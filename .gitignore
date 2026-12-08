@@ -1,0 +1,9 @@
+.DS_Store
+.build/
+.swiftpm/
+DerivedData/
+App/Simple.xcodeproj/
+App/Generated/
+App/Config/Local.xcconfig
+App/build*/
+*.xcresult
