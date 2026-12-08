@@ -43,6 +43,8 @@ public struct MiniGameDescriptor: Identifiable, Equatable, Hashable, Sendable {
     public let symbol: String
     public let accent: GameAccent
     public let supportsDaily: Bool
+    /// Campaign has difficulty spikes (see `LevelPacing.isHardLevel`).
+    public let hasHardLevels: Bool
 
     public init(
         id: GameID,
@@ -50,7 +52,8 @@ public struct MiniGameDescriptor: Identifiable, Equatable, Hashable, Sendable {
         tagline: String,
         symbol: String,
         accent: GameAccent,
-        supportsDaily: Bool
+        supportsDaily: Bool,
+        hasHardLevels: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -58,6 +61,19 @@ public struct MiniGameDescriptor: Identifiable, Equatable, Hashable, Sendable {
         self.symbol = symbol
         self.accent = accent
         self.supportsDaily = supportsDaily
+        self.hasHardLevels = hasHardLevels
+    }
+
+    public func isHardLevel(_ number: Int) -> Bool {
+        hasHardLevels && LevelPacing.isHardLevel(number)
+    }
+}
+
+/// Shared campaign pacing.
+public enum LevelPacing {
+    /// Every fifth level is a difficulty spike.
+    public static func isHardLevel(_ number: Int) -> Bool {
+        number >= 5 && number % 5 == 0
     }
 }
 
@@ -69,7 +85,8 @@ public enum GameRegistry {
             tagline: "Desliza cada pieza hacia su puerta.",
             symbol: "square.grid.2x2.fill",
             accent: .blue,
-            supportsDaily: true
+            supportsDaily: true,
+            hasHardLevels: true
         ),
         MiniGameDescriptor(
             id: .drop,

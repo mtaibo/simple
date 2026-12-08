@@ -11,27 +11,15 @@ struct ShiftView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var mode: GameSessionMode
-    @State private var level: ShiftLevel
-    @State private var scene: ShiftScene
-    @State private var hud: ShiftHUDState
+    @State private var level: ShiftLevel?
+    @State private var scene: ShiftScene?
+    @State private var hud = ShiftHUDState(moves: 0, clearedBlocks: 0, totalBlocks: 0, canUndo: false, isWon: false)
     @State private var elapsedSeconds: Int = 0
     @State private var hasRecordedWin: Bool = false
 
     init(mode: GameSessionMode) {
         self.initialMode = mode
-        let loadedLevel = Self.makeLevel(for: mode)
         self._mode = State(initialValue: mode)
-        self._level = State(initialValue: loadedLevel)
-        self._scene = State(initialValue: ShiftScene(level: loadedLevel, isDark: false))
-        self._hud = State(
-            initialValue: ShiftHUDState(
-                moves: 0,
-                clearedBlocks: 0,
-                totalBlocks: loadedLevel.initialBlocks.count,
-                canUndo: false,
-                isWon: false
-            )
-        )
     }
 
     var body: some View {
@@ -48,31 +36,33 @@ struct ShiftView: View {
                     .padding(.horizontal, 24)
                     .padding(.top, 2)
 
-                ShiftSceneHost(scene: scene, isDark: colorScheme == .dark)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .padding(.bottom, 16)
+                ZStack {
+                    if let scene {
+                        ShiftSceneHost(scene: scene, isDark: colorScheme == .dark)
+                    }
+                    if level == nil {
+                        ProgressView()
+                            .controlSize(.large)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(.bottom, 16)
             }
 
-            if hud.isWon {
+            if hud.isWon && level != nil {
                 winOverlay
                     .transition(.opacity.combined(with: .scale(scale: 0.95)))
             }
         }
         .animation(.spring(response: 0.32, dampingFraction: 0.86), value: hud.isWon)
-        .onAppear {
-            scene.setAppearance(isDark: colorScheme == .dark)
-            scene.onHUDChange = { newState in
-                hud = newState
-                if newState.isWon && !hasRecordedWin {
-                    hasRecordedWin = true
-                    recordWin(moves: newState.moves)
-                }
-            }
+        .task {
+            await load(initialMode)
         }
         .onChange(of: colorScheme) { _, newScheme in
-            scene.setAppearance(isDark: newScheme == .dark)
+            scene?.setAppearance(isDark: newScheme == .dark)
         }
-        .task(id: level.id) {
+        .task(id: level?.id) {
+            guard level != nil else { return }
             elapsedSeconds = 0
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
@@ -91,9 +81,20 @@ struct ShiftView: View {
 
             Spacer()
 
-            Text(navigationTitle)
-                .font(.headline)
-                .foregroundStyle(.primary)
+            HStack(spacing: 6) {
+                Text(navigationTitle)
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+                if level?.isHard == true {
+                    Label("Difícil", systemImage: "flame.fill")
+                        .labelStyle(.titleAndIcon)
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.orange, in: Capsule())
+                }
+            }
 
             Spacer()
 
@@ -103,7 +104,7 @@ struct ShiftView: View {
                     label: "Deshacer",
                     disabled: !hud.canUndo || hud.isWon
                 ) {
-                    scene.undo()
+                    scene?.undo()
                 }
 
                 circleIconButton(
@@ -239,7 +240,7 @@ struct ShiftView: View {
                             day: day,
                             moves: hud.moves,
                             durationSeconds: elapsedSeconds,
-                            parMoves: level.parMoves
+                            parMoves: level?.parMoves
                         )
                         let shareText = ShareFormatter.dailySummary(
                             gameName: "Shift",
@@ -288,18 +289,49 @@ struct ShiftView: View {
     }
 
     private func advance(to nextMode: GameSessionMode) {
-        let nextLevel = Self.makeLevel(for: nextMode)
+        level = nil
+        hud = ShiftHUDState(moves: 0, clearedBlocks: 0, totalBlocks: 0, canUndo: false, isWon: false)
+        Task {
+            await load(nextMode)
+        }
+    }
+
+    /// Builds (or takes the prefetched) level for `nextMode` and shows it; prefetches the next campaign level.
+    private func load(_ nextMode: GameSessionMode) async {
+        let nextLevel = await ShiftLevelLoader.shared.level(for: nextMode)
         mode = nextMode
-        level = nextLevel
         hasRecordedWin = false
         elapsedSeconds = 0
-        scene.setLevel(nextLevel)
+        hud = ShiftHUDState(
+            moves: 0,
+            clearedBlocks: 0,
+            totalBlocks: nextLevel.totalBlockCount,
+            canUndo: false,
+            isWon: false
+        )
+        if let scene {
+            scene.setLevel(nextLevel)
+        } else {
+            let created = ShiftScene(level: nextLevel, isDark: colorScheme == .dark)
+            created.onHUDChange = { newState in
+                hud = newState
+                if newState.isWon && !hasRecordedWin {
+                    hasRecordedWin = true
+                    recordWin(moves: newState.moves)
+                }
+            }
+            scene = created
+        }
+        level = nextLevel
+        if case .level(let number) = nextMode {
+            await ShiftLevelLoader.shared.prefetch(.level(number + 1))
+        }
     }
 
     private func restartCurrentLevel() {
         hasRecordedWin = false
         elapsedSeconds = 0
-        scene.reset()
+        scene?.reset()
     }
 
     private func recordWin(moves: Int) {
@@ -323,19 +355,8 @@ struct ShiftView: View {
                 day: day,
                 moves: moves,
                 durationSeconds: elapsedSeconds,
-                parMoves: level.parMoves
+                parMoves: level?.parMoves
             )
-        }
-    }
-
-    private static func makeLevel(for mode: GameSessionMode) -> ShiftLevel {
-        switch mode {
-        case .level(let number):
-            ShiftGenerator.level(number: number)
-        case .daily(let day):
-            ShiftGenerator.daily(day: day)
-        case .freePlay(let difficulty, let seed):
-            ShiftGenerator.freePlay(difficulty: difficulty, seed: seed)
         }
     }
 }

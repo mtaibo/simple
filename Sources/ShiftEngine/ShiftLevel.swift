@@ -6,13 +6,20 @@ public struct Gate: Codable, Equatable, Hashable, Sendable, Identifiable {
     public let start: Int
     public let length: Int
     public let color: BlockColor
+    /// Cleared blocks required before this gate opens (0 = open from the start).
+    public let unlockAfter: Int
 
-    public init(id: Int, edge: BoardEdge, start: Int, length: Int, color: BlockColor) {
+    public init(id: Int, edge: BoardEdge, start: Int, length: Int, color: BlockColor, unlockAfter: Int = 0) {
         self.id = id
         self.edge = edge
         self.start = start
         self.length = max(1, length)
         self.color = color
+        self.unlockAfter = max(0, unlockAfter)
+    }
+
+    public func isOpen(clearedCount: Int) -> Bool {
+        clearedCount >= unlockAfter
     }
 
     public var indices: Range<Int> {
@@ -98,6 +105,71 @@ public struct BlockShape: Codable, Equatable, Hashable, Sendable {
         .l0, .l90, .l180, .l270,
         .tUp, .tDown, .tLeft, .tRight,
     ]
+
+    /// Cell count of the shape.
+    public var size: Int { offsets.count }
+
+    /// The shape turned a quarter turn counter-clockwise.
+    public func rotated() -> BlockShape {
+        BlockShape(offsets: offsets.map { GridPoint(x: -$0.y, y: $0.x) })
+    }
+
+    /// The shape mirrored left to right.
+    public func mirrored() -> BlockShape {
+        BlockShape(offsets: offsets.map { GridPoint(x: -$0.x, y: $0.y) })
+    }
+
+    /// Every distinct rotation and reflection of the shape.
+    public var orientations: [BlockShape] {
+        var result: [BlockShape] = []
+        var current = self
+        for _ in 0 ..< 4 {
+            for candidate in [current, current.mirrored()] where !result.contains(candidate) {
+                result.append(candidate)
+            }
+            current = current.rotated()
+        }
+        return result
+    }
+
+    private static func parse(_ rows: [String]) -> BlockShape {
+        var cells: [GridPoint] = []
+        for (rowIndex, row) in rows.reversed().enumerated() {
+            for (x, ch) in row.enumerated() where ch == "#" {
+                cells.append(GridPoint(x: x, y: rowIndex))
+            }
+        }
+        return BlockShape(offsets: cells)
+    }
+
+    /// Shape families by size, each with all of its orientations, for the dense generator.
+    public enum Family: String, CaseIterable, Sendable {
+        case mono, domino, tromino, trominoL, square, tetrominoI, tetrominoL, tetrominoT, tetrominoS
+        case rect2x3, pentominoL, pentominoP, pentominoT, pentominoU, pentominoPlus, pentominoV
+
+        public var base: BlockShape {
+            switch self {
+            case .mono: BlockShape.parse(["#"])
+            case .domino: BlockShape.parse(["##"])
+            case .tromino: BlockShape.parse(["###"])
+            case .trominoL: BlockShape.parse(["#.", "##"])
+            case .square: BlockShape.parse(["##", "##"])
+            case .tetrominoI: BlockShape.parse(["####"])
+            case .tetrominoL: BlockShape.parse(["#.", "#.", "##"])
+            case .tetrominoT: BlockShape.parse(["###", ".#."])
+            case .tetrominoS: BlockShape.parse([".##", "##."])
+            case .rect2x3: BlockShape.parse(["###", "###"])
+            case .pentominoL: BlockShape.parse(["#.", "#.", "#.", "##"])
+            case .pentominoP: BlockShape.parse(["##", "##", "#."])
+            case .pentominoT: BlockShape.parse(["###", ".#.", ".#."])
+            case .pentominoU: BlockShape.parse(["#.#", "###"])
+            case .pentominoPlus: BlockShape.parse([".#.", "###", ".#."])
+            case .pentominoV: BlockShape.parse(["#..", "#..", "###"])
+            }
+        }
+
+        public var shapes: [BlockShape] { base.orientations }
+    }
 }
 
 public struct Block: Codable, Equatable, Hashable, Sendable, Identifiable {
@@ -148,41 +220,109 @@ public struct ShiftMove: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+/// A covered area: it hides the blocks inside until enough blocks have been cleared.
+public struct Crate: Codable, Equatable, Hashable, Sendable, Identifiable {
+    public let id: Int
+    public let origin: GridPoint
+    public let width: Int
+    public let height: Int
+    /// Cleared blocks required before the crate opens.
+    public let unlockAfter: Int
+    /// Blocks revealed when the crate opens; every cell lies inside the crate.
+    public let blocks: [Block]
+
+    public init(id: Int, origin: GridPoint, width: Int, height: Int, unlockAfter: Int, blocks: [Block]) {
+        self.id = id
+        self.origin = origin
+        self.width = width
+        self.height = height
+        self.unlockAfter = max(1, unlockAfter)
+        self.blocks = blocks
+    }
+
+    public var cells: [GridPoint] {
+        var result: [GridPoint] = []
+        for y in origin.y ..< origin.y + height {
+            for x in origin.x ..< origin.x + width {
+                result.append(GridPoint(x: x, y: y))
+            }
+        }
+        return result
+    }
+
+    public func contains(_ point: GridPoint) -> Bool {
+        point.x >= origin.x && point.x < origin.x + width && point.y >= origin.y && point.y < origin.y + height
+    }
+
+    public func isOpen(clearedCount: Int) -> Bool {
+        clearedCount >= unlockAfter
+    }
+}
+
 public struct ShiftLevel: Codable, Equatable, Sendable {
     public let id: String
     public let columns: Int
     public let rows: Int
     public let walls: Set<GridPoint>
+    /// Cells outside the board's irregular outline.
+    public let voids: Set<GridPoint>
+    /// Cells only blocks of the given color can enter.
+    public let colorCells: [GridPoint: BlockColor]
     public let gates: [Gate]
+    public let crates: [Crate]
     public let initialBlocks: [Block]
     public let parMoves: Int
     public let solutionHint: [ShiftMove]
+    /// A difficulty spike level (every fifth campaign level).
+    public let isHard: Bool
 
     public init(
         id: String,
         columns: Int,
         rows: Int,
         walls: Set<GridPoint> = [],
+        voids: Set<GridPoint> = [],
+        colorCells: [GridPoint: BlockColor] = [:],
         gates: [Gate],
+        crates: [Crate] = [],
         initialBlocks: [Block],
         parMoves: Int,
-        solutionHint: [ShiftMove] = []
+        solutionHint: [ShiftMove] = [],
+        isHard: Bool = false
     ) {
         self.id = id
         self.columns = columns
         self.rows = rows
         self.walls = walls
+        self.voids = voids
+        self.colorCells = colorCells
         self.gates = gates
+        self.crates = crates
         self.initialBlocks = initialBlocks
         self.parMoves = max(1, parMoves)
         self.solutionHint = solutionHint
+        self.isHard = isHard
+    }
+
+    /// Every block in the level, visible or hidden in a crate.
+    public var totalBlockCount: Int {
+        initialBlocks.count + crates.reduce(0) { $0 + $1.blocks.count }
     }
 
     public func isInBounds(_ point: GridPoint) -> Bool {
         point.x >= 0 && point.x < columns && point.y >= 0 && point.y < rows
     }
 
+    /// Inside the outline (not void).
+    public func isOnBoard(_ point: GridPoint) -> Bool {
+        isInBounds(point) && !voids.contains(point)
+    }
+
     public func gateColor(on edge: BoardEdge, index: Int) -> BlockColor? {
         gates.first { $0.edge == edge && $0.contains(index: index) }?.color
+    }
+
+    public func gate(on edge: BoardEdge, index: Int) -> Gate? {
+        gates.first { $0.edge == edge && $0.contains(index: index) }
     }
 }

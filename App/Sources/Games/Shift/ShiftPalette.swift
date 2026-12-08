@@ -38,6 +38,41 @@ struct ShiftPalette {
             : UIColor(white: 1.0, alpha: 0.55)
     }
 
+    var crateFill: UIColor {
+        isDark
+            ? UIColor(red: 0.20, green: 0.20, blue: 0.22, alpha: 1.0)
+            : UIColor(red: 0.86, green: 0.87, blue: 0.90, alpha: 1.0)
+    }
+
+    var crateStripe: UIColor {
+        isDark
+            ? UIColor(white: 1.0, alpha: 0.05)
+            : UIColor(white: 1.0, alpha: 0.55)
+    }
+
+    var crateBorder: UIColor {
+        isDark
+            ? UIColor(white: 1.0, alpha: 0.14)
+            : UIColor(white: 0.0, alpha: 0.10)
+    }
+
+    var counterText: UIColor {
+        isDark ? UIColor(white: 1.0, alpha: 0.92) : UIColor(white: 0.0, alpha: 0.72)
+    }
+
+    /// A frozen gate: its color washed out towards ice.
+    func frozenFill(for color: BlockColor) -> UIColor {
+        let ice = isDark
+            ? UIColor(red: 0.62, green: 0.78, blue: 0.92, alpha: 1.0)
+            : UIColor(red: 0.76, green: 0.88, blue: 0.97, alpha: 1.0)
+        var r1: CGFloat = 0, g1: CGFloat = 0, b1: CGFloat = 0, a1: CGFloat = 0
+        var r2: CGFloat = 0, g2: CGFloat = 0, b2: CGFloat = 0, a2: CGFloat = 0
+        fill(for: color).getRed(&r1, green: &g1, blue: &b1, alpha: &a1)
+        ice.getRed(&r2, green: &g2, blue: &b2, alpha: &a2)
+        let t: CGFloat = 0.7
+        return UIColor(red: r1 + (r2 - r1) * t, green: g1 + (g2 - g1) * t, blue: b1 + (b2 - b1) * t, alpha: 1.0)
+    }
+
     var shadowColor: UIColor {
         isDark
             ? UIColor(white: 0.0, alpha: 0.58)

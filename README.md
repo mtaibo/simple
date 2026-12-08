@@ -18,13 +18,13 @@ Simple is a single native iOS app collecting tactile puzzle and arcade games beh
 
 ## Games
 
-- **Shift** — slide geometric blocks into matching edge gates, with axis-locked rails, countdown locks, progressive levels, a one-shot daily puzzle and random Free Play.
+- **Shift** — slide geometric blocks into matching edge gates on dense, irregular boards, with axis-locked rails, countdown locks, frozen gates, covered crates, color-only cells, a hard level every five, a one-shot daily puzzle and random Free Play.
 - **Drop** — steer a 3D hole across sector-packed arenas with real Bullet rigid-body physics, grow across 8 sizes, dodge dark time-penalty hazards, and swallow every target shape before the countdown runs out.
 
 ## Architecture
 
 - **`Sources/SimpleCore/`** — shared game registry, deterministic daily/level seeding (`SplitMix64`), free-play difficulties, local stats and share formatting. Pure Swift.
-- **`Sources/ShiftEngine/`** — pure Swift rules, axis-lock & countdown-lock logic, and reverse-construction solvable puzzle generator for *Shift*.
+- **`Sources/ShiftEngine/`** — pure Swift rules for *Shift*, a bitboard solver that measures difficulty, and a generator that packs the board densely and colors each block by peeling a solution, so every level is solvable.
 - **`Sources/DropEngine/`** — pure Swift 3D sector-based arena layout, geometric fit metrics (`physicalFitRadius`) and guaranteed-growth level generator for *Drop*.
 - **`App/`** — native SwiftUI shell (Home cards + per-game Hub) + 120 Hz SpriteKit (*Shift*) and SceneKit 3D (*Drop*) renderers + procedural `AVAudioEngine` sound and customizable `CoreHaptics`, generated with XcodeGen (`App/project.yml`).
 

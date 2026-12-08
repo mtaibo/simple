@@ -89,9 +89,15 @@ struct GameHubView: View {
                     Text("Nivel \(record.currentLevel)")
                         .font(.headline)
                         .foregroundStyle(.primary)
-                    Text("Dificultad progresiva")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                    if game.isHardLevel(record.currentLevel) {
+                        Label("Nivel difícil", systemImage: "flame.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.orange)
+                    } else {
+                        Text("Dificultad progresiva")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 Spacer()

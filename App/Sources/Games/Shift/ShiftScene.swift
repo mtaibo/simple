@@ -29,16 +29,20 @@ final class ShiftScene: SKScene {
     private let blocksLayer = SKNode()
     private let exitCropNode = SKCropNode()
     private let gatesLayer = SKNode()
+    private let cratesLayer = SKNode()
     private let fxLayer = SKNode()
 
     private struct GateEntry {
         let gate: Gate
         let node: SKShapeNode
         var isHidden: Bool = false
+        var counter: SKNode?
+        var isFrozen: Bool = false
     }
 
     private var blockNodes: [Int: SKNode] = [:]
     private var gateNodes: [GateEntry] = []
+    private var crateNodes: [Int: SKNode] = [:]
 
     // Continuous 120 Hz drag physics state
     private struct DragState {
@@ -80,8 +84,10 @@ final class ShiftScene: SKScene {
             blocksLayer.zPosition = 5
             exitCropNode.zPosition = 8
             gatesLayer.zPosition = 15
+            cratesLayer.zPosition = 6
             fxLayer.zPosition = 30
             addChild(boardLayer)
+            addChild(cratesLayer)
             addChild(blocksLayer)
             addChild(exitCropNode)
             addChild(gatesLayer)
@@ -119,6 +125,7 @@ final class ShiftScene: SKScene {
         syncBlockNodes(animated: true)
         updateLockBadges(animated: true)
         updateGateVisibility(animated: true)
+        updateCrates(animated: true)
         emitHUD()
     }
 
@@ -131,6 +138,7 @@ final class ShiftScene: SKScene {
         syncBlockNodes(animated: true)
         updateLockBadges(animated: true)
         updateGateVisibility(animated: true)
+        updateCrates(animated: true)
         emitHUD()
     }
 
@@ -476,6 +484,7 @@ final class ShiftScene: SKScene {
         computeLayout()
         drawBoardAndWalls()
         drawGates()
+        drawCrates()
         syncBlockNodes(animated: animated, rebuildTextures: true)
         updateLockBadges(animated: false)
     }
@@ -487,17 +496,28 @@ final class ShiftScene: SKScene {
         let boardW = CGFloat(cols) * cellSize
         let boardH = CGFloat(rows) * cellSize
 
-        let trayRect = CGRect(
-            x: boardOrigin.x - framePadding,
-            y: boardOrigin.y - framePadding,
-            width: boardW + framePadding * 2,
-            height: boardH + framePadding * 2
-        )
+        // The tray follows the board's outline: the union of every on-board cell grown by the frame padding.
         let trayCorner = min(28, cellSize * 0.42)
-        let trayPath = UIBezierPath(roundedRect: trayRect, cornerRadius: trayCorner)
+        var trayPath = CGPath(rect: .zero, transform: nil)
+        var first = true
+        for x in 0 ..< cols {
+            for y in 0 ..< rows where !game.level.voids.contains(GridPoint(x: x, y: y)) {
+                let cell = CGRect(
+                    x: boardOrigin.x + CGFloat(x) * cellSize - framePadding,
+                    y: boardOrigin.y + CGFloat(y) * cellSize - framePadding,
+                    width: cellSize + framePadding * 2,
+                    height: cellSize + framePadding * 2
+                )
+                let piece = CGPath(roundedRect: cell, cornerWidth: trayCorner, cornerHeight: trayCorner, transform: nil)
+                trayPath = first ? piece : trayPath.union(piece)
+                first = false
+            }
+        }
+        _ = boardW
+        _ = boardH
 
         if !isDark {
-            let shadowTray = SKShapeNode(path: trayPath.cgPath)
+            let shadowTray = SKShapeNode(path: trayPath)
             shadowTray.fillColor = UIColor(white: 0.0, alpha: 0.045)
             shadowTray.strokeColor = .clear
             shadowTray.position = CGPoint(x: 0, y: -3)
@@ -505,7 +525,7 @@ final class ShiftScene: SKScene {
             boardLayer.addChild(shadowTray)
         }
 
-        let tray = SKShapeNode(path: trayPath.cgPath)
+        let tray = SKShapeNode(path: trayPath)
         tray.fillColor = palette.trayFill
         tray.strokeColor = palette.trayBorder
         tray.lineWidth = 1.0
@@ -522,7 +542,17 @@ final class ShiftScene: SKScene {
                     width: cellSize - tileInset * 2,
                     height: cellSize - tileInset * 2
                 )
-                if game.level.walls.contains(p) {
+                if game.level.voids.contains(p) {
+                    continue
+                }
+                if let cellColor = game.level.colorCells[p] {
+                    let slot = SKShapeNode(rect: rect, cornerRadius: tileCorner)
+                    slot.fillColor = palette.fill(for: cellColor).withAlphaComponent(isDark ? 0.22 : 0.16)
+                    slot.strokeColor = palette.fill(for: cellColor).withAlphaComponent(0.85)
+                    slot.lineWidth = max(2, cellSize * 0.05)
+                    slot.zPosition = 1
+                    boardLayer.addChild(slot)
+                } else if game.level.walls.contains(p) {
                     let wallNode = SKShapeNode(rect: rect, cornerRadius: tileCorner)
                     wallNode.fillColor = palette.wallFill
                     wallNode.strokeColor = .clear
@@ -597,15 +627,150 @@ final class ShiftScene: SKScene {
             )
             let node = SKShapeNode(rect: localRect, cornerRadius: gateThickness / 2)
             node.position = center
-            node.fillColor = palette.fill(for: gate.color)
+            let isFrozen = game.remainingLocks(for: gate) > 0
+            node.fillColor = isFrozen ? palette.frozenFill(for: gate.color) : palette.fill(for: gate.color)
             node.strokeColor = .clear
-            let isCleared = !game.blocks.contains(where: { $0.color == gate.color })
+            let isCleared = !game.remainingColors.contains(gate.color)
             node.alpha = isCleared ? 0.0 : 0.96
             if isCleared {
                 node.setScale(0.15)
             }
             gatesLayer.addChild(node)
-            gateNodes.append(GateEntry(gate: gate, node: node, isHidden: isCleared))
+
+            var counter: SKNode?
+            if gate.unlockAfter > 0 {
+                let badge = makeCounterBadge(value: game.remainingLocks(for: gate), diameter: max(20, cellSize * 0.46))
+                let outward = gate.edge.outwardDirection
+                let offset = gateThickness / 2 + max(12, cellSize * 0.3)
+                badge.position = CGPoint(
+                    x: center.x + CGFloat(outward.dx) * offset,
+                    y: center.y + CGFloat(outward.dy) * offset
+                )
+                badge.alpha = isFrozen ? 1 : 0
+                gatesLayer.addChild(badge)
+                counter = badge
+            }
+            gateNodes.append(GateEntry(gate: gate, node: node, isHidden: isCleared, counter: counter, isFrozen: isFrozen))
+        }
+    }
+
+    /// A small round counter (frozen gates and crates).
+    private func makeCounterBadge(value: Int, diameter: CGFloat) -> SKNode {
+        let badge = SKNode()
+        let bg = SKShapeNode(circleOfRadius: diameter / 2)
+        bg.fillColor = isDark ? UIColor(white: 0.16, alpha: 0.96) : UIColor(white: 1.0, alpha: 0.96)
+        bg.strokeColor = palette.crateBorder
+        bg.lineWidth = 1
+        badge.addChild(bg)
+        let label = SKLabelNode(text: "\(value)")
+        label.name = "counterText"
+        label.fontName = "SFProRounded-Bold"
+        label.fontSize = diameter * 0.52
+        label.fontColor = palette.counterText
+        label.verticalAlignmentMode = .center
+        label.horizontalAlignmentMode = .center
+        badge.addChild(label)
+        return badge
+    }
+
+    private func setCounter(_ badge: SKNode, to value: Int, animated: Bool) {
+        guard let label = badge.childNode(withName: "counterText") as? SKLabelNode else { return }
+        let text = "\(value)"
+        guard label.text != text else { return }
+        label.text = text
+        if animated {
+            badge.run(SKAction.sequence([
+                SKAction.scale(to: 1.18, duration: 0.08),
+                SKAction.scale(to: 1.0, duration: 0.10),
+            ]))
+        }
+    }
+
+    // MARK: - Crates
+
+    private func drawCrates() {
+        cratesLayer.removeAllChildren()
+        crateNodes.removeAll()
+        let inset = max(2.5, cellSize * 0.07)
+        let corner = max(8, cellSize * 0.22)
+        for crate in game.level.crates {
+            let rect = CGRect(
+                x: boardOrigin.x + CGFloat(crate.origin.x) * cellSize + inset,
+                y: boardOrigin.y + CGFloat(crate.origin.y) * cellSize + inset,
+                width: CGFloat(crate.width) * cellSize - inset * 2,
+                height: CGFloat(crate.height) * cellSize - inset * 2
+            )
+            let container = SKNode()
+            container.position = CGPoint(x: rect.midX, y: rect.midY)
+            let local = CGRect(x: -rect.width / 2, y: -rect.height / 2, width: rect.width, height: rect.height)
+
+            let body = SKShapeNode(rect: local, cornerRadius: corner)
+            body.fillColor = palette.crateFill
+            body.strokeColor = palette.crateBorder
+            body.lineWidth = 1
+            container.addChild(body)
+
+            // Diagonal slats, clipped to the crate.
+            let crop = SKCropNode()
+            let mask = SKShapeNode(rect: local.insetBy(dx: 3, dy: 3), cornerRadius: corner - 2)
+            mask.fillColor = .white
+            mask.strokeColor = .clear
+            crop.maskNode = mask
+            let slats = CGMutablePath()
+            let step = max(10, cellSize * 0.32)
+            var x = local.minX - local.height
+            while x < local.maxX {
+                slats.move(to: CGPoint(x: x, y: local.minY))
+                slats.addLine(to: CGPoint(x: x + local.height, y: local.maxY))
+                x += step
+            }
+            let slatNode = SKShapeNode(path: slats)
+            slatNode.strokeColor = palette.crateStripe
+            slatNode.lineWidth = max(2, cellSize * 0.07)
+            crop.addChild(slatNode)
+            container.addChild(crop)
+
+            let badge = makeCounterBadge(value: game.remainingLocks(for: crate), diameter: max(26, cellSize * 0.62))
+            badge.name = "crateCounter"
+            badge.zPosition = 2
+            container.addChild(badge)
+
+            let open = crate.isOpen(clearedCount: game.clearedCount)
+            container.alpha = open ? 0 : 1
+            cratesLayer.addChild(container)
+            crateNodes[crate.id] = container
+        }
+    }
+
+    private func updateCrates(animated: Bool) {
+        for crate in game.level.crates {
+            guard let node = crateNodes[crate.id] else { continue }
+            let open = crate.isOpen(clearedCount: game.clearedCount)
+            if let badge = node.childNode(withName: "crateCounter") {
+                setCounter(badge, to: game.remainingLocks(for: crate), animated: animated && !open)
+            }
+            let isShown = node.alpha > 0.5
+            if open && isShown {
+                node.removeAllActions()
+                if animated {
+                    let pop = SKAction.group([
+                        SKAction.scale(to: 1.06, duration: 0.18),
+                        SKAction.fadeOut(withDuration: 0.22),
+                    ])
+                    pop.timingMode = .easeOut
+                    node.run(pop)
+                } else {
+                    node.alpha = 0
+                }
+            } else if !open && !isShown {
+                node.removeAllActions()
+                node.setScale(1)
+                if animated {
+                    node.run(SKAction.fadeIn(withDuration: 0.18))
+                } else {
+                    node.alpha = 1
+                }
+            }
         }
     }
 
@@ -614,8 +779,25 @@ final class ShiftScene: SKScene {
         delayedColor: BlockColor? = nil,
         delay: Double = 0
     ) {
-        let activeColors = Set(game.blocks.map(\.color))
+        let activeColors = game.remainingColors
         for i in gateNodes.indices {
+            let frozen = game.remainingLocks(for: gateNodes[i].gate) > 0
+            if let counter = gateNodes[i].counter {
+                setCounter(counter, to: game.remainingLocks(for: gateNodes[i].gate), animated: animated)
+                counter.removeAction(forKey: "fade")
+                counter.run(SKAction.fadeAlpha(to: frozen ? 1 : 0, duration: animated ? 0.2 : 0), withKey: "fade")
+            }
+            if frozen != gateNodes[i].isFrozen {
+                gateNodes[i].isFrozen = frozen
+                let target = frozen ? palette.frozenFill(for: gateNodes[i].gate.color) : palette.fill(for: gateNodes[i].gate.color)
+                gateNodes[i].node.fillColor = target
+                if animated && !frozen {
+                    gateNodes[i].node.run(SKAction.sequence([
+                        SKAction.scale(to: 1.25, duration: 0.10),
+                        SKAction.scale(to: 1.0, duration: 0.16),
+                    ]))
+                }
+            }
             let color = gateNodes[i].gate.color
             let shouldHide = !activeColors.contains(color)
             guard shouldHide != gateNodes[i].isHidden else { continue }
@@ -1229,6 +1411,13 @@ final class ShiftScene: SKScene {
             }
 
             spawnDisintegrationStream(for: block, at: origin, edge: edge, duration: duration)
+        }
+
+        // A crate may have opened: show its blocks.
+        updateCrates(animated: true)
+        if game.blocks.contains(where: { blockNodes[$0.id] == nil }) {
+            syncBlockNodes(animated: true)
+            updateLockBadges(animated: false)
         }
 
         if game.isWon {

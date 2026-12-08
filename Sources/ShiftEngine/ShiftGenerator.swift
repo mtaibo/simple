@@ -1,19 +1,50 @@
 import Foundation
 import SimpleCore
 
+/// Builds Shift levels: a dense random packing on an irregular board, checked and scored by
+/// `ShiftSolver`. Several candidates are generated per level and the one matching the level's
+/// target difficulty is kept.
 public enum ShiftGenerator {
-    private struct Profile {
-        let columns: Int
-        let rows: Int
-        let colorCount: Int
-        let targetBlocks: Int
-        let minBlocks: Int
-        let wallCount: Int
-        let scrambleMoves: Int
-        let maxAxisLocked: Int
-        let maxCountdownLocks: Int
-        let maxLockThreshold: Int
-        let shapePool: [BlockShape]
+    /// Everything that shapes a level. Campaign levels grow along a continuous curve; every fifth
+    /// level is a difficulty spike.
+    public struct Profile: Sendable {
+        var columns: Int
+        var rows: Int
+        var colorCount: Int
+        /// Share of the visible board (outside crates) covered by blocks.
+        var density: Double
+        var families: [(family: BlockShape.Family, weight: Int)]
+        var notches: Int
+        var walls: Int
+        var colorCellGroups: Int
+        var frozenGates: Int
+        var crates: Int
+        var maxAxisLocked: Int
+        var maxCountdownLocks: Int
+        var maxLockThreshold: Int
+        var gateLengths: ClosedRange<Int>
+        var candidates: Int
+        /// 0…1: which solvable candidate to keep, from easiest to hardest.
+        var pick: Double
+        /// 0…1: chance a block that could leave early is barred from that gate (see `ShiftSolver.peel`).
+        var banChance: Double
+        /// 0…1: chance of forcing a point where nothing can leave until the board is rearranged.
+        var stuckChance: Double
+        var isHard: Bool
+    }
+
+    /// Campaign levels where each mechanic first appears.
+    public enum Introduces {
+        public static let axisLock = 4
+        public static let outline = 6
+        public static let countdownLock = 8
+        public static let frozenGate = 11
+        public static let colorCell = 16
+        public static let crate = 21
+    }
+
+    public static func isHardLevel(_ number: Int) -> Bool {
+        LevelPacing.isHardLevel(number)
     }
 
     public static func level(number: Int) -> ShiftLevel {
@@ -24,19 +55,8 @@ public enum ShiftGenerator {
 
     public static func daily(day: DayKey) -> ShiftLevel {
         let seed = DailySeed.seed(for: .shift, day: day)
-        let profile = Profile(
-            columns: 6,
-            rows: 6,
-            colorCount: 5,
-            targetBlocks: 11,
-            minBlocks: 9,
-            wallCount: 2,
-            scrambleMoves: 10,
-            maxAxisLocked: 2,
-            maxCountdownLocks: 2,
-            maxLockThreshold: 4,
-            shapePool: BlockShape.standardPool
-        )
+        var profile = profile(forLevel: 24)
+        profile.isHard = false
         return generate(id: "shift-daily-\(day.isoString)", seed: seed, profile: profile)
     }
 
@@ -44,676 +64,693 @@ public enum ShiftGenerator {
         let profile: Profile
         switch difficulty {
         case .easy:
-            profile = Profile(
-                columns: 5, rows: 5, colorCount: 4,
-                targetBlocks: 7, minBlocks: 5, wallCount: 1,
-                scrambleMoves: 5, maxAxisLocked: 1, maxCountdownLocks: 0, maxLockThreshold: 0,
-                shapePool: BlockShape.standardPool
-            )
+            profile = Self.profile(forLevel: 7)
         case .medium:
-            profile = Profile(
-                columns: 6, rows: 6, colorCount: 5,
-                targetBlocks: 10, minBlocks: 8, wallCount: 2,
-                scrambleMoves: 10, maxAxisLocked: 2, maxCountdownLocks: 2, maxLockThreshold: 3,
-                shapePool: BlockShape.standardPool
-            )
+            profile = Self.profile(forLevel: 18)
         case .hard:
-            profile = Profile(
-                columns: 7, rows: 7, colorCount: 6,
-                targetBlocks: 14, minBlocks: 11, wallCount: 3,
-                scrambleMoves: 15, maxAxisLocked: 3, maxCountdownLocks: 3, maxLockThreshold: 5,
-                shapePool: BlockShape.advancedPool
-            )
+            profile = Self.profile(forLevel: 35)
         }
-        return generate(id: "shift-free-\(difficulty.rawValue)-\(seed)", seed: seed, profile: profile)
+        var adjusted = profile
+        adjusted.isHard = false
+        return generate(id: "shift-free-\(difficulty.rawValue)-\(seed)", seed: seed, profile: adjusted)
     }
 
-    private static func profile(forLevel level: Int) -> Profile {
-        switch level {
-        case 1 ... 2:
-            return Profile(
-                columns: 5, rows: 5, colorCount: 3,
-                targetBlocks: 6, minBlocks: 5, wallCount: 1,
-                scrambleMoves: 4, maxAxisLocked: 0, maxCountdownLocks: 0, maxLockThreshold: 0,
-                shapePool: [.bar2H, .bar2V, .single, .l0, .l90, .square2]
-            )
-        case 3:
-            return Profile(
-                columns: 5, rows: 5, colorCount: 4,
-                targetBlocks: 7, minBlocks: 6, wallCount: 1,
-                scrambleMoves: 6, maxAxisLocked: 0, maxCountdownLocks: 0, maxLockThreshold: 0,
-                shapePool: BlockShape.standardPool
-            )
-        case 4 ... 6:
-            return Profile(
-                columns: 6, rows: 6, colorCount: 4,
-                targetBlocks: 9, minBlocks: 7, wallCount: 2,
-                scrambleMoves: 8, maxAxisLocked: 2, maxCountdownLocks: 0, maxLockThreshold: 0,
-                shapePool: BlockShape.standardPool
-            )
-        case 7 ... 10:
-            return Profile(
-                columns: 6, rows: 6, colorCount: 5,
-                targetBlocks: 11, minBlocks: 8, wallCount: 2,
-                scrambleMoves: 11, maxAxisLocked: 2, maxCountdownLocks: 2, maxLockThreshold: 3,
-                shapePool: BlockShape.standardPool
-            )
-        case 11 ... 16:
-            return Profile(
-                columns: 7, rows: 7, colorCount: 5,
-                targetBlocks: 13, minBlocks: 10, wallCount: 3,
-                scrambleMoves: 14, maxAxisLocked: 3, maxCountdownLocks: 2, maxLockThreshold: 4,
-                shapePool: BlockShape.advancedPool
-            )
-        default:
-            return Profile(
-                columns: 7, rows: 7, colorCount: 6,
-                targetBlocks: 14, minBlocks: 11, wallCount: 3,
-                scrambleMoves: 16, maxAxisLocked: 3, maxCountdownLocks: 3, maxLockThreshold: 6,
-                shapePool: BlockShape.advancedPool
-            )
+    // MARK: - Progression
+
+    public static func profile(forLevel n: Int) -> Profile {
+        let hard = isHardLevel(n)
+        let t = min(1.0, Double(n - 1) / 40.0)
+
+        var columns = 5 + Int((t * 4).rounded())
+        var rows = min(12, columns + 2 + (n >= 15 ? 1 : 0))
+        if hard {
+            rows = min(12, rows + 1)
+            if n >= 25 { columns = min(9, columns + 1) }
         }
+
+        let colorCount: Int = switch n {
+        case ..<4: 3
+        case ..<10: 4
+        case ..<20: 5
+        default: 6
+        }
+
+        var density = 0.72 + 0.17 * min(1.0, Double(n - 1) / 24.0)
+        if hard { density += 0.04 }
+        density = min(0.94, density)
+
+        var families: [(family: BlockShape.Family, weight: Int)] = [
+            (.mono, n < 8 ? 3 : 1), (.domino, 5), (.tromino, 4), (.trominoL, 4), (.square, 4),
+        ]
+        if n >= 3 {
+            families += [(.tetrominoI, 2), (.tetrominoL, 4), (.tetrominoT, 3), (.tetrominoS, 2)]
+        }
+        if n >= 8 {
+            let w = min(4, 1 + (n - 8) / 6)
+            families += [
+                (.pentominoL, w), (.pentominoP, w), (.pentominoPlus, w),
+                (.pentominoT, max(1, w - 1)), (.pentominoU, max(1, w - 1)), (.pentominoV, max(1, w - 1)),
+            ]
+        }
+        if n >= 12 {
+            families += [(.rect2x3, min(4, 1 + (n - 12) / 6))]
+        }
+
+        func ramp(from start: Int, step: Int, max cap: Int) -> Int {
+            guard n >= start else { return 0 }
+            return min(cap, 1 + (n - start) / step)
+        }
+
+        var profile = Profile(
+            columns: columns,
+            rows: rows,
+            colorCount: colorCount,
+            density: density,
+            families: families,
+            notches: ramp(from: Introduces.outline, step: 6, max: 4),
+            walls: n >= 10 ? 1 : 0,
+            colorCellGroups: ramp(from: Introduces.colorCell, step: 12, max: 2),
+            frozenGates: ramp(from: Introduces.frozenGate, step: 8, max: 3),
+            crates: ramp(from: Introduces.crate, step: 12, max: 2),
+            maxAxisLocked: ramp(from: Introduces.axisLock, step: 10, max: 3),
+            maxCountdownLocks: ramp(from: Introduces.countdownLock, step: 10, max: 3),
+            maxLockThreshold: n >= Introduces.countdownLock ? min(8, 3 + (n - Introduces.countdownLock) / 6) : 0,
+            gateLengths: n < 8 ? 2 ... 3 : 2 ... 4,
+            candidates: 6,
+            pick: 0.75,
+            banChance: 0.35 + 0.5 * min(1.0, Double(n - 1) / 30.0),
+            stuckChance: 0.1 + 0.45 * min(1.0, Double(n - 1) / 30.0),
+            isHard: hard
+        )
+        if hard {
+            profile.candidates = 9
+            profile.pick = 1.0
+            profile.banChance = min(0.95, profile.banChance + 0.15)
+            profile.stuckChance = min(0.8, profile.stuckChance + 0.2)
+            if n >= Introduces.frozenGate { profile.frozenGates = min(4, profile.frozenGates + 1) }
+            if n >= Introduces.crate { profile.crates = min(3, profile.crates + 1) }
+        }
+        return profile
+    }
+
+    // MARK: - Generation
+
+    private struct Candidate {
+        let level: ShiftLevel
+        let difficulty: Double
     }
 
     private static func generate(id: String, seed: UInt64, profile: Profile) -> ShiftLevel {
-        var best: (level: ShiftLevel, score: Int)?
-
-        for attempt in 0 ..< 20 {
-            var rng = SeededGenerator(seed: seed &+ UInt64(attempt) &* 0x9E37_79B9_7F4A_7C15)
-            guard let candidate = buildCandidate(id: id, profile: profile, rng: &rng) else {
-                continue
+        var working = profile
+        for relax in 0 ..< 4 {
+            var solvable: [Candidate] = []
+            let attempts = working.candidates * 3
+            for attempt in 0 ..< attempts {
+                var rng = SeededGenerator(
+                    seed: seed &+ UInt64(relax &* 1_000 &+ attempt) &* 0x9E37_79B9_7F4A_7C15
+                )
+                if let candidate = buildCandidate(id: id, profile: working, rng: &rng) {
+                    solvable.append(candidate)
+                    if solvable.count >= working.candidates { break }
+                }
             }
-            guard verifySolvable(candidate) else { continue }
-            let score = scoreCandidate(candidate)
-            if best == nil || score > best!.score {
-                best = (candidate, score)
+            if !solvable.isEmpty {
+                let sorted = solvable.sorted { $0.difficulty < $1.difficulty }
+                let index = Int((Double(sorted.count - 1) * working.pick).rounded())
+                return sorted[index].level
             }
-            if attempt >= 9, let current = best,
-               current.level.initialBlocks.count >= profile.targetBlocks,
-               current.score >= profile.targetBlocks * 34
-            {
-                break
-            }
-        }
-
-        if let best {
-            return best.level
+            working.density -= 0.05
+            working.crates = max(0, working.crates - 1)
         }
         return fallbackLevel(id: id)
     }
 
-    private static func buildCandidate(
-        id: String,
-        profile: Profile,
-        rng: inout SeededGenerator
-    ) -> ShiftLevel? {
-        let colors = Array(BlockColor.allCases.prefix(profile.colorCount))
-        let gates = buildGates(
-            columns: profile.columns,
-            rows: profile.rows,
-            colors: colors,
-            rng: &rng
+    private static func buildCandidate(id: String, profile: Profile, rng: inout SeededGenerator) -> Candidate? {
+        let columns = profile.columns
+        let rows = profile.rows
+
+        let voids = buildOutline(columns: columns, rows: rows, notches: profile.notches, rng: &rng)
+        let walls = buildWalls(columns: columns, rows: rows, count: profile.walls, voids: voids, rng: &rng)
+        var blocked = voids.union(walls)
+
+        let colors = Array(BlockColor.allCases.prefix(profile.colorCount)).shuffled(using: &rng)
+        guard let gates = buildGates(
+            columns: columns, rows: rows, colors: colors, blocked: blocked,
+            lengths: profile.gateLengths, rng: &rng
+        ) else { return nil }
+
+        let crateRects = buildCrates(
+            columns: columns, rows: rows, count: profile.crates, blocked: blocked, gates: gates, rng: &rng
         )
-        let walls = buildWalls(
-            columns: profile.columns,
-            rows: profile.rows,
-            count: profile.wallCount,
-            rng: &rng
+        let colorCells = buildColorCells(
+            columns: columns, rows: rows, groups: profile.colorCellGroups, colors: colors,
+            blocked: blocked, crates: crateRects, rng: &rng
         )
+        blocked.formUnion(walls)
 
-        let shellLevel = ShiftLevel(
-            id: id,
-            columns: profile.columns,
-            rows: profile.rows,
-            walls: walls,
-            gates: gates,
-            initialBlocks: [],
-            parMoves: 1
+        // Zone 0 is the visible board, zone i the inside of crate i.
+        var zoneOf: [GridPoint: Int] = [:]
+        for y in 0 ..< rows {
+            for x in 0 ..< columns {
+                let p = GridPoint(x: x, y: y)
+                guard !blocked.contains(p) else { continue }
+                let crateIndex = crateRects.firstIndex { $0.contains(p) }
+                zoneOf[p] = crateIndex.map { $0 + 1 } ?? 0
+            }
+        }
+
+        let colorWeights = Dictionary(uniqueKeysWithValues: colors.map { ($0, Int.random(in: 1 ... 5, using: &rng)) })
+        var packed = pack(
+            zoneOf: zoneOf, zoneDensity: { $0 == 0 ? profile.density : 0.97 },
+            families: profile.families, gates: gates, colorCells: colorCells,
+            colorWeights: colorWeights, rng: &rng
         )
+        guard !packed.isEmpty else { return nil }
 
-        var blocks: [Block] = []
-        var reverseMoves: [ShiftMove] = []
-        var nextBlockID = 1
-        var axisLockedCount = 0
+        let usedGates = gates
 
-        var failures = 0
-        while blocks.count < profile.targetBlocks && failures < 60 {
-            let countsByColor = Dictionary(grouping: blocks, by: \.color).mapValues(\.count)
-            let minCount = colors.map { countsByColor[$0, default: 0] }.min() ?? 0
-            let preferredColors = colors.filter { countsByColor[$0, default: 0] == minCount }
-            let color = preferredColors.randomElement(using: &rng) ?? colors[0]
+        let visibleCount = packed.filter { $0.zone == 0 }.count
+        let totalCount = packed.count
+        guard visibleCount >= 4 else { return nil }
 
-            guard let gate = gates.first(where: { $0.color == color }) else {
-                failures += 1
-                continue
-            }
+        // Crate thresholds: open in sequence as the visible board empties.
+        var crates: [Crate] = []
+        var threshold = 0
+        for (i, rect) in crateRects.enumerated() {
+            let inside = packed.filter { $0.zone == i + 1 }.map(\.block)
+            guard !inside.isEmpty else { continue }
+            let low = max(threshold + 1, Int(Double(visibleCount) * 0.35))
+            let high = max(low, Int(Double(visibleCount) * 0.75))
+            threshold = Int.random(in: low ... high, using: &rng)
+            crates.append(Crate(
+                id: i + 1, origin: rect.origin, width: rect.width, height: rect.height,
+                unlockAfter: threshold, blocks: inside
+            ))
+        }
+        let crateZoneIDs = Set(crates.map(\.id))
+        packed.removeAll { $0.zone != 0 && !crateZoneIDs.contains($0.zone) }
 
-            let fittingShapes = profile.shapePool.filter { $0.span(along: gate.edge) <= gate.length }
-            guard let shape = fittingShapes.randomElement(using: &rng) else {
-                failures += 1
-                continue
-            }
-
-            // Decide if this block is an axis-locked rail block aligned with its gate.
-            let shouldAxisLock = axisLockedCount < profile.maxAxisLocked
-                && blocks.count >= 2
-                && Int.random(in: 0 ..< 100, using: &rng) < 35
-            let axisLock: BlockAxisLock = shouldAxisLock
-                ? (gate.edge.isHorizontal ? .vertical : .horizontal)
-                : .none
-
-            let obstacles = occupiedSet(walls: walls, blocks: blocks)
-            let entryOrigins = validEntryOrigins(
-                shape: shape,
-                color: color,
-                axisLock: axisLock,
-                gate: gate,
-                level: shellLevel,
-                obstacles: obstacles
-            )
-            guard let entryOrigin = entryOrigins.randomElement(using: &rng) else {
-                failures += 1
-                continue
-            }
-
-            let reachable = ShiftGame.reachableOrigins(
-                shape: shape,
-                from: entryOrigin,
-                axisLock: axisLock,
-                columns: profile.columns,
-                rows: profile.rows,
-                obstacles: obstacles
-            )
-
-            let nonExitOrigins = reachable.filter { origin in
-                !canExitAnyEdge(
-                    shape: shape,
-                    color: color,
-                    axisLock: axisLock,
-                    at: origin,
-                    level: shellLevel,
-                    obstacles: obstacles
+        // Frozen gates: a few gates open only after some blocks have left.
+        var finalGates = usedGates
+        if profile.frozenGates > 0 {
+            let frozenIDs = Set(usedGates.shuffled(using: &rng).prefix(min(profile.frozenGates, usedGates.count - 1)).map(\.id))
+            finalGates = usedGates.map { gate in
+                guard frozenIDs.contains(gate.id) else { return gate }
+                let low = max(1, Int(Double(totalCount) * 0.12))
+                let high = max(low, Int(Double(totalCount) * 0.4))
+                return Gate(
+                    id: gate.id, edge: gate.edge, start: gate.start, length: gate.length,
+                    color: gate.color, unlockAfter: Int.random(in: low ... high, using: &rng)
                 )
             }
-            guard !nonExitOrigins.isEmpty else {
-                failures += 1
-                continue
-            }
-
-            let corridorCells = exitCorridorCells(for: blocks, gates: gates, level: shellLevel)
-
-            let ranked = nonExitOrigins.sorted { a, b in
-                let scoreA = placementScore(origin: a, entry: entryOrigin, shape: shape, corridors: corridorCells)
-                let scoreB = placementScore(origin: b, entry: entryOrigin, shape: shape, corridors: corridorCells)
-                if scoreA != scoreB { return scoreA > scoreB }
-                return a < b
-            }
-            let topSlice = max(1, min(3, ranked.count))
-            let chosenOrigin = ranked[Int.random(in: 0 ..< topSlice, using: &rng)]
-
-            let block = Block(
-                id: nextBlockID,
-                color: color,
-                shape: shape,
-                origin: chosenOrigin,
-                axisLock: axisLock,
-                lockCount: 0
-            )
-            nextBlockID += 1
-            if axisLock != .none {
-                axisLockedCount += 1
-            }
-            blocks.append(block)
-            reverseMoves.append(
-                ShiftMove(
-                    blockID: block.id,
-                    from: chosenOrigin,
-                    to: entryOrigin,
-                    exitedVia: gate.edge
-                )
-            )
-            failures = 0
         }
 
-        guard blocks.count >= profile.minBlocks else { return nil }
+        let visibleBlocks = packed.filter { $0.zone == 0 }.map(\.block)
+        var level = ShiftLevel(
+            id: id, columns: columns, rows: rows, walls: walls, voids: voids,
+            colorCells: colorCells, gates: finalGates, crates: crates,
+            initialBlocks: visibleBlocks, parMoves: 1, isHard: profile.isHard
+        )
 
-        // Reverse-scramble: move already-placed blocks into positions that block other blocks' gates.
-        var lastScrambledID: Int?
-        var scrambleApplied = 0
-        for _ in 0 ..< (profile.scrambleMoves * 4) {
-            if scrambleApplied >= profile.scrambleMoves { break }
-            let candidates = blocks.filter { $0.id != lastScrambledID }
-            guard let chosen = candidates.randomElement(using: &rng),
-                  let idx = blocks.firstIndex(where: { $0.id == chosen.id })
-            else { continue }
-
-            let obstacles = occupiedSet(walls: walls, blocks: blocks, excludingID: chosen.id)
-            let reachable = ShiftGame.reachableOrigins(
-                shape: chosen.shape,
-                from: chosen.origin,
-                axisLock: chosen.axisLock,
-                columns: profile.columns,
-                rows: profile.rows,
-                obstacles: obstacles
-            )
-
-            let validDestinations = reachable.filter { dest in
-                dest != chosen.origin
-                    && !canExitAnyEdge(
-                        shape: chosen.shape,
-                        color: chosen.color,
-                        axisLock: chosen.axisLock,
-                        at: dest,
-                        level: shellLevel,
-                        obstacles: obstacles
-                    )
-            }
-            guard !validDestinations.isEmpty else { continue }
-
-            let otherBlocks = blocks.filter { $0.id != chosen.id }
-            let corridors = exitCorridorCells(for: otherBlocks, gates: gates, level: shellLevel)
-
-            let sorted = validDestinations.sorted { a, b in
-                let sa = placementScore(origin: a, entry: chosen.origin, shape: chosen.shape, corridors: corridors)
-                let sb = placementScore(origin: b, entry: chosen.origin, shape: chosen.shape, corridors: corridors)
-                if sa != sb { return sa > sb }
-                return a < b
-            }
-            let pickIndex = Int.random(in: 0 ..< min(3, sorted.count), using: &rng)
-            let dest = sorted[pickIndex]
-
-            var trialBlocks = blocks
-            trialBlocks[idx].origin = dest
-
-            if anyBlockCanImmediatelyExit(blocks: trialBlocks, level: shellLevel) {
-                continue
-            }
-
-            let oldOrigin = chosen.origin
-            blocks = trialBlocks
-            reverseMoves.append(
-                ShiftMove(blockID: chosen.id, from: dest, to: oldOrigin, exitedVia: nil)
-            )
-            lastScrambledID = chosen.id
-            scrambleApplied += 1
+        // Colors come from peeling: each block takes the color of the gate it leaves through.
+        guard let peel = ShiftSolver.peel(level, banChance: profile.banChance, stuckChance: profile.stuckChance, rng: &rng) else { return nil }
+        level = applying(peel.repair, to: level)
+        level = recolored(level, gateOf: peel.gateOf)
+        guard level.initialBlocks.count >= 4, level.gates.count >= 2, replays(level, peel.moves) else {
+            return nil
         }
+        let solved = (moves: peel.moves, ())
+        level = rebuilt(level, blocks: level.initialBlocks, crates: level.crates, solution: solved.moves)
+        level = assignLocks(level, profile: profile, rng: &rng)
+        guard let final = ShiftSolver.solve(level), replays(level, final.moves) else { return nil }
+        level = rebuilt(level, blocks: level.initialBlocks, crates: level.crates, solution: final.moves)
 
-        let solution = Array(reverseMoves.reversed())
+        // Keep the board looking full: drop candidates the repair emptied too much.
+        let visibleArea = zoneOf.values.filter { $0 == 0 }.count
+        let coveredCells = level.initialBlocks.reduce(0) { $0 + $1.shape.size }
+        let occupancy = Double(coveredCells) / Double(max(1, visibleArea + removedCrateArea(level, crateRects)))
+        guard occupancy >= profile.density - 0.12 else { return nil }
 
-        // Assign countdown locks to blocks that don't need to move until >= 2 other blocks exit.
-        if profile.maxCountdownLocks > 0 && profile.maxLockThreshold >= 2 {
-            var exitsBeforeFirstMove: [Int: Int] = [:]
-            var exitsSoFar = 0
-            for move in solution {
-                if exitsBeforeFirstMove[move.blockID] == nil {
-                    exitsBeforeFirstMove[move.blockID] = exitsSoFar
-                }
-                if move.exitedVia != nil {
-                    exitsSoFar += 1
-                }
-            }
+        let difficulty = Double(final.shuffleMoves) * 3
+            + Double(final.maxShuffleDepth) * 8
+            + Double(final.stuckPoints) * 5
+            + log2(Double(max(1, final.expandedStates))) * 4
+            + Double(level.totalBlockCount)
+            + occupancy * 20
+        return Candidate(level: level, difficulty: difficulty)
+    }
 
-            let eligibleIndices = blocks.indices
-                .filter { idx in
-                    let b = blocks[idx]
-                    // Keep lock visuals clean: prefer blocks without an axis lock or combine sparingly.
-                    let exitsBefore = exitsBeforeFirstMove[b.id] ?? 0
-                    return exitsBefore >= 2 && b.axisLock == .none
-                }
-                .sorted { a, b in
-                    (exitsBeforeFirstMove[blocks[a].id] ?? 0) > (exitsBeforeFirstMove[blocks[b].id] ?? 0)
-                }
+    /// Area of crates that were dropped (emptied by the repair): it became visible board.
+    private static func removedCrateArea(_ level: ShiftLevel, _ rects: [Rect]) -> Int {
+        rects.filter { rect in !level.crates.contains { $0.origin == rect.origin } }
+            .reduce(0) { $0 + $1.width * $1.height }
+    }
 
-            var locksPlaced = 0
-            for idx in eligibleIndices {
-                if locksPlaced >= profile.maxCountdownLocks { break }
-                let maxAllowed = min(profile.maxLockThreshold, exitsBeforeFirstMove[blocks[idx].id] ?? 0)
-                guard maxAllowed >= 2 else { continue }
-                let chosenLock = Int.random(in: 2 ... maxAllowed, using: &rng)
-                blocks[idx].lockCount = chosenLock
-                locksPlaced += 1
-            }
-        }
-
-        let activeColors = Set(blocks.map(\.color))
-        let usedGates = gates.filter { activeColors.contains($0.color) }
-
-        return ShiftLevel(
-            id: id,
-            columns: profile.columns,
-            rows: profile.rows,
-            walls: walls,
-            gates: usedGates,
-            initialBlocks: blocks,
-            parMoves: solution.count,
-            solutionHint: solution
+    private static func rebuilt(_ level: ShiftLevel, blocks: [Block], crates: [Crate], gates: [Gate]? = nil, solution: [ShiftMove]) -> ShiftLevel {
+        ShiftLevel(
+            id: level.id, columns: level.columns, rows: level.rows, walls: level.walls, voids: level.voids,
+            colorCells: level.colorCells, gates: gates ?? level.gates, crates: crates,
+            initialBlocks: blocks, parMoves: max(1, solution.count), solutionHint: solution, isHard: level.isHard
         )
     }
 
-    private static func placementScore(
-        origin: GridPoint,
-        entry: GridPoint,
-        shape: BlockShape,
-        corridors: Set<GridPoint>
-    ) -> Int {
-        let dist = origin.manhattanDistance(to: entry)
-        var corridorHits = 0
-        for offset in shape.offsets {
-            let p = GridPoint(x: origin.x + offset.x, y: origin.y + offset.y)
-            if corridors.contains(p) {
-                corridorHits += 1
-            }
+    private static func applying(_ repair: ShiftRepair, to level: ShiftLevel) -> ShiftLevel {
+        let blocks = level.initialBlocks.filter { !repair.removedBlockIDs.contains($0.id) }
+        let crates: [Crate] = level.crates.compactMap { crate in
+            let inside = crate.blocks.filter { !repair.removedBlockIDs.contains($0.id) }
+            guard !inside.isEmpty else { return nil }
+            return Crate(
+                id: crate.id, origin: crate.origin, width: crate.width, height: crate.height,
+                unlockAfter: repair.crateUnlocks[crate.id] ?? crate.unlockAfter, blocks: inside
+            )
         }
-        return dist * 3 + corridorHits * 6
+        let gates: [Gate] = level.gates.map { gate in
+            Gate(
+                id: gate.id, edge: gate.edge, start: gate.start, length: gate.length, color: gate.color,
+                unlockAfter: repair.gateUnlocks[gate.id] ?? gate.unlockAfter
+            )
+        }
+        return rebuilt(level, blocks: blocks, crates: crates, gates: gates, solution: [])
     }
 
-    private static func exitCorridorCells(
-        for blocks: [Block],
-        gates: [Gate],
-        level: ShiftLevel
+    private static func recolored(_ level: ShiftLevel, gateOf: [Int: Int]) -> ShiftLevel {
+        let colorOfGate = Dictionary(uniqueKeysWithValues: level.gates.map { ($0.id, $0.color) })
+        func paint(_ block: Block) -> Block {
+            let color = gateOf[block.id].flatMap { colorOfGate[$0] } ?? block.color
+            return Block(id: block.id, color: color, shape: block.shape, origin: block.origin)
+        }
+        let blocks = level.initialBlocks.map(paint)
+        let crates = level.crates.map { crate in
+            Crate(
+                id: crate.id, origin: crate.origin, width: crate.width, height: crate.height,
+                unlockAfter: crate.unlockAfter, blocks: crate.blocks.map(paint)
+            )
+        }
+        let used = Set(gateOf.values)
+        return rebuilt(level, blocks: blocks, crates: crates, gates: level.gates.filter { used.contains($0.id) }, solution: [])
+    }
+
+    private static func replays(_ level: ShiftLevel, _ moves: [ShiftMove]) -> Bool {
+        var game = ShiftGame(level: level)
+        for move in moves {
+            guard game.commitMove(blockID: move.blockID, to: move.to, exitVia: move.exitedVia) else { return false }
+        }
+        return game.isWon
+    }
+
+    // MARK: - Board
+
+    /// Notches carved into the border: cells outside the board's outline.
+    private static func buildOutline(columns: Int, rows: Int, notches: Int, rng: inout SeededGenerator) -> Set<GridPoint> {
+        guard notches > 0 else { return [] }
+        var voids: Set<GridPoint> = []
+        var placed = 0
+        var tries = 0
+        while placed < notches && tries < 40 {
+            tries += 1
+            let edge = BoardEdge.allCases.randomElement(using: &rng)!
+            let span = edge.isHorizontal ? columns : rows
+            let length = Int.random(in: 1 ... min(3, span / 3), using: &rng)
+            let depth = Int.random(in: 1 ... 2, using: &rng)
+            let start = Int.random(in: 0 ... (span - length), using: &rng)
+            var cells: [GridPoint] = []
+            for a in start ..< start + length {
+                for d in 0 ..< depth {
+                    switch edge {
+                    case .top: cells.append(GridPoint(x: a, y: rows - 1 - d))
+                    case .bottom: cells.append(GridPoint(x: a, y: d))
+                    case .left: cells.append(GridPoint(x: d, y: a))
+                    case .right: cells.append(GridPoint(x: columns - 1 - d, y: a))
+                    }
+                }
+            }
+            let trial = voids.union(cells)
+            guard trial.count <= columns * rows / 6, isConnected(columns: columns, rows: rows, blocked: trial) else { continue }
+            voids = trial
+            placed += 1
+        }
+        return voids
+    }
+
+    private static func buildWalls(
+        columns: Int, rows: Int, count: Int, voids: Set<GridPoint>, rng: inout SeededGenerator
     ) -> Set<GridPoint> {
-        var cells: Set<GridPoint> = []
-        for block in blocks {
-            guard let gate = gates.first(where: { $0.color == block.color }) else { continue }
-            for cell in block.cells {
-                switch gate.edge {
-                case .top:
-                    if cell.y + 1 < level.rows {
-                        for ny in (cell.y + 1) ..< level.rows {
-                            cells.insert(GridPoint(x: cell.x, y: ny))
+        guard count > 0 else { return [] }
+        var interior: [GridPoint] = []
+        for x in 1 ..< (columns - 1) {
+            for y in 1 ..< (rows - 1) {
+                let p = GridPoint(x: x, y: y)
+                let nearVoid = voids.contains { abs($0.x - x) <= 1 && abs($0.y - y) <= 1 }
+                if !nearVoid { interior.append(p) }
+            }
+        }
+        interior.shuffle(using: &rng)
+        return Set(interior.prefix(count))
+    }
+
+    private static func isConnected(columns: Int, rows: Int, blocked: Set<GridPoint>) -> Bool {
+        var open: [GridPoint] = []
+        for y in 0 ..< rows {
+            for x in 0 ..< columns where !blocked.contains(GridPoint(x: x, y: y)) {
+                open.append(GridPoint(x: x, y: y))
+            }
+        }
+        guard let first = open.first else { return false }
+        var seen: Set<GridPoint> = [first]
+        var queue = [first]
+        while let p = queue.popLast() {
+            for d in Direction.allCases {
+                let n = p.stepped(d)
+                guard n.x >= 0, n.x < columns, n.y >= 0, n.y < rows, !blocked.contains(n), !seen.contains(n) else { continue }
+                seen.insert(n)
+                queue.append(n)
+            }
+        }
+        return seen.count == open.count
+    }
+
+    /// One gate per color, spread over the four edges, only where the board reaches the edge.
+    private static func buildGates(
+        columns: Int, rows: Int, colors: [BlockColor], blocked: Set<GridPoint>,
+        lengths: ClosedRange<Int>, rng: inout SeededGenerator
+    ) -> [Gate]? {
+        var used: [BoardEdge: Set<Int>] = [.top: [], .bottom: [], .left: [], .right: []]
+        var gates: [Gate] = []
+        var edges = BoardEdge.allCases.shuffled(using: &rng)
+        while edges.count < colors.count {
+            edges += BoardEdge.allCases.shuffled(using: &rng)
+        }
+
+        func boundaryCell(_ edge: BoardEdge, _ i: Int) -> GridPoint {
+            switch edge {
+            case .top: GridPoint(x: i, y: rows - 1)
+            case .bottom: GridPoint(x: i, y: 0)
+            case .left: GridPoint(x: 0, y: i)
+            case .right: GridPoint(x: columns - 1, y: i)
+            }
+        }
+
+        for (idx, color) in colors.enumerated() {
+            var placed = false
+            for edge in [edges[idx]] + BoardEdge.allCases.shuffled(using: &rng) {
+                let span = edge.isHorizontal ? columns : rows
+                let wanted = Int.random(in: lengths, using: &rng)
+                for length in stride(from: min(wanted, span - 1), through: 2, by: -1) {
+                    var padded: [Int] = []
+                    var exact: [Int] = []
+                    for start in 0 ... (span - length) {
+                        let range = start ..< start + length
+                        guard range.allSatisfy({ !blocked.contains(boundaryCell(edge, $0)) }) else { continue }
+                        let pad = max(0, start - 1) ..< min(span, start + length + 1)
+                        if pad.allSatisfy({ !used[edge]!.contains($0) }) {
+                            padded.append(start)
+                        } else if range.allSatisfy({ !used[edge]!.contains($0) }) {
+                            exact.append(start)
                         }
                     }
-                case .bottom:
-                    if cell.y > 0 {
-                        for ny in 0 ..< cell.y {
-                            cells.insert(GridPoint(x: cell.x, y: ny))
-                        }
-                    }
-                case .right:
-                    if cell.x + 1 < level.columns {
-                        for nx in (cell.x + 1) ..< level.columns {
-                            cells.insert(GridPoint(x: nx, y: cell.y))
-                        }
-                    }
-                case .left:
-                    if cell.x > 0 {
-                        for nx in 0 ..< cell.x {
-                            cells.insert(GridPoint(x: nx, y: cell.y))
-                        }
+                    let pool = padded.isEmpty ? exact : padded
+                    if let start = pool.randomElement(using: &rng) {
+                        for i in start ..< start + length { used[edge]!.insert(i) }
+                        gates.append(Gate(id: gates.count + 1, edge: edge, start: start, length: length, color: color))
+                        placed = true
+                        break
                     }
                 }
+                if placed { break }
             }
+            if !placed { return nil }
+        }
+        return gates
+    }
+
+    private struct Rect {
+        let origin: GridPoint
+        let width: Int
+        let height: Int
+        func contains(_ p: GridPoint) -> Bool {
+            p.x >= origin.x && p.x < origin.x + width && p.y >= origin.y && p.y < origin.y + height
+        }
+        func intersects(_ o: Rect, margin: Int) -> Bool {
+            origin.x - margin < o.origin.x + o.width && o.origin.x - margin < origin.x + width
+                && origin.y - margin < o.origin.y + o.height && o.origin.y - margin < origin.y + height
+        }
+    }
+
+    /// Crates sit away from the gates' edges so the board around them stays playable.
+    private static func buildCrates(
+        columns: Int, rows: Int, count: Int, blocked: Set<GridPoint>, gates: [Gate], rng: inout SeededGenerator
+    ) -> [Rect] {
+        guard count > 0 else { return [] }
+        var rects: [Rect] = []
+        var tries = 0
+        while rects.count < count && tries < 60 {
+            tries += 1
+            let w = Int.random(in: 3 ... min(5, columns - 2), using: &rng)
+            let h = Int.random(in: 2 ... min(4, rows / 3), using: &rng)
+            let x = Int.random(in: 0 ... (columns - w), using: &rng)
+            let y = Int.random(in: 0 ... (rows - h), using: &rng)
+            let rect = Rect(origin: GridPoint(x: x, y: y), width: w, height: h)
+            var ok = true
+            for cy in y ..< y + h {
+                for cx in x ..< x + w where blocked.contains(GridPoint(x: cx, y: cy)) {
+                    ok = false
+                }
+            }
+            guard ok, !rects.contains(where: { $0.intersects(rect, margin: 0) }) else { continue }
+            // Keep the visible area big enough to play the first part of the level.
+            let covered = rects.reduce(w * h) { $0 + $1.width * $1.height }
+            guard covered <= (columns * rows) * 45 / 100 else { continue }
+            rects.append(rect)
+        }
+        return rects
+    }
+
+    private static func buildColorCells(
+        columns: Int, rows: Int, groups: Int, colors: [BlockColor], blocked: Set<GridPoint>,
+        crates: [Rect], rng: inout SeededGenerator
+    ) -> [GridPoint: BlockColor] {
+        guard groups > 0 else { return [:] }
+        var cells: [GridPoint: BlockColor] = [:]
+        var tries = 0
+        var placed = 0
+        while placed < groups && tries < 40 {
+            tries += 1
+            let horizontal = Bool.random(using: &rng)
+            let x = Int.random(in: 1 ... (columns - (horizontal ? 3 : 2)), using: &rng)
+            let y = Int.random(in: 1 ... (rows - (horizontal ? 2 : 3)), using: &rng)
+            let pair = [GridPoint(x: x, y: y), horizontal ? GridPoint(x: x + 1, y: y) : GridPoint(x: x, y: y + 1)]
+            guard pair.allSatisfy({ p in
+                !blocked.contains(p) && cells[p] == nil && !crates.contains(where: { $0.contains(p) })
+            }) else { continue }
+            let color = colors.randomElement(using: &rng)!
+            for p in pair { cells[p] = color }
+            placed += 1
         }
         return cells
     }
 
-    /// Strictly ONE tight gate per color.
-    private static func buildGates(
-        columns: Int,
-        rows: Int,
-        colors: [BlockColor],
+    // MARK: - Packing
+
+    private struct Packed {
+        let block: Block
+        let zone: Int
+    }
+
+    /// Fills each zone densely: a few cells are reserved as holes, then the most constrained empty
+    /// cell is covered first with a random fitting shape of a color whose gate can take it.
+    private static func pack(
+        zoneOf: [GridPoint: Int],
+        zoneDensity: (Int) -> Double,
+        families: [(family: BlockShape.Family, weight: Int)],
+        gates: [Gate],
+        colorCells: [GridPoint: BlockColor],
+        colorWeights: [BlockColor: Int],
         rng: inout SeededGenerator
-    ) -> [Gate] {
-        var gates: [Gate] = []
+    ) -> [Packed] {
+        var empty = Set(zoneOf.keys)
+        let byZone = Dictionary(grouping: zoneOf.keys, by: { zoneOf[$0]! })
+        for zone in byZone.keys.sorted() {
+            let cells = byZone[zone]!.sorted().shuffled(using: &rng)
+            let holes = Int((Double(cells.count) * (1 - zoneDensity(zone))).rounded())
+            for p in cells.prefix(holes) { empty.remove(p) }
+        }
+        var free = empty
+
+        let gateByColor = Dictionary(uniqueKeysWithValues: gates.map { ($0.color, $0) })
+        let shapeChoices: [(shape: BlockShape, weight: Int)] = families.flatMap { entry in
+            entry.family.shapes.map { ($0, entry.weight) }
+        }
+
+        func fits(_ shape: BlockShape, _ gate: Gate) -> Bool {
+            shape.span(along: gate.edge) <= gate.length
+        }
+
+        var result: [Packed] = []
         var nextID = 1
-        let edges = BoardEdge.allCases.shuffled(using: &rng)
-        var usedEdgeCells: [BoardEdge: Set<Int>] = [
-            .top: [], .bottom: [], .left: [], .right: [],
-        ]
+        var skipped: Set<GridPoint> = []
 
-        for (idx, color) in colors.enumerated() {
-            let preferredEdge = edges[idx % edges.count]
-            let span = preferredEdge.isHorizontal ? columns : rows
-            let preferredLength: Int = (span >= 6 && idx == 0) ? 3 : 2
+        while true {
+            let candidates = free.subtracting(skipped)
+            guard !candidates.isEmpty else { break }
+            // Most constrained cell first.
+            var best: [GridPoint] = []
+            var bestScore = Int.max
+            for p in candidates {
+                let score = Direction.allCases.filter { free.contains(p.stepped($0)) }.count
+                if score < bestScore {
+                    bestScore = score
+                    best = [p]
+                } else if score == bestScore {
+                    best.append(p)
+                }
+            }
+            let cell = best.sorted().randomElement(using: &rng)!
+            let zone = zoneOf[cell]!
 
-            if let gate = placeGate(
-                id: nextID,
-                edge: preferredEdge,
-                span: span,
-                preferredLength: preferredLength,
-                color: color,
-                used: &usedEdgeCells[preferredEdge]!,
-                rng: &rng
-            ) {
-                gates.append(gate)
-                nextID += 1
-            } else {
-                for altEdge in edges where altEdge != preferredEdge {
-                    let altSpan = altEdge.isHorizontal ? columns : rows
-                    if let gate = placeGate(
-                        id: nextID,
-                        edge: altEdge,
-                        span: altSpan,
-                        preferredLength: 2,
-                        color: color,
-                        used: &usedEdgeCells[altEdge]!,
-                        rng: &rng
-                    ) {
-                        gates.append(gate)
-                        nextID += 1
-                        break
+            var placements: [(origin: GridPoint, shape: BlockShape, colors: [BlockColor], weight: Int)] = []
+            for (shape, weight) in shapeChoices {
+                for anchor in shape.offsets {
+                    let origin = GridPoint(x: cell.x - anchor.x, y: cell.y - anchor.y)
+                    let cells = shape.offsets.map { GridPoint(x: origin.x + $0.x, y: origin.y + $0.y) }
+                    guard cells.allSatisfy({ free.contains($0) && zoneOf[$0] == zone }) else { continue }
+                    let forced = Set(cells.compactMap { colorCells[$0] })
+                    guard forced.count <= 1 else { continue }
+                    let colors = gateByColor.keys.filter { color in
+                        fits(shape, gateByColor[color]!) && (forced.isEmpty || forced.contains(color))
                     }
+                    guard !colors.isEmpty else { continue }
+                    placements.append((origin, shape, colors.sorted { $0.rawValue < $1.rawValue }, weight * shape.size))
                 }
             }
-        }
 
-        return gates
-    }
+            guard !placements.isEmpty else {
+                skipped.insert(cell)
+                continue
+            }
 
-    private static func placeGate(
-        id: Int,
-        edge: BoardEdge,
-        span: Int,
-        preferredLength: Int,
-        color: BlockColor,
-        used: inout Set<Int>,
-        rng: inout SeededGenerator
-    ) -> Gate? {
-        for length in stride(from: min(preferredLength, span), through: 1, by: -1) {
-            var paddedStarts: [Int] = []
-            var exactStarts: [Int] = []
-            for start in 0 ... (span - length) {
-                let range = start ..< (start + length)
-                let padded = max(0, start - 1) ..< min(span, start + length + 1)
-                if padded.allSatisfy({ !used.contains($0) }) {
-                    paddedStarts.append(start)
-                } else if range.allSatisfy({ !used.contains($0) }) {
-                    exactStarts.append(start)
+            let totalWeight = placements.reduce(0) { $0 + $1.weight }
+            var roll = Int.random(in: 0 ..< totalWeight, using: &rng)
+            var chosen = placements[0]
+            for placement in placements {
+                roll -= placement.weight
+                if roll < 0 {
+                    chosen = placement
+                    break
                 }
             }
-            let pool = paddedStarts.isEmpty ? exactStarts : paddedStarts
-            if let chosen = pool.randomElement(using: &rng) {
-                for i in chosen ..< (chosen + length) {
-                    used.insert(i)
-                }
-                return Gate(id: id, edge: edge, start: chosen, length: length, color: color)
-            }
-        }
-        return nil
-    }
 
-    private static func buildWalls(
-        columns: Int,
-        rows: Int,
-        count: Int,
-        rng: inout SeededGenerator
-    ) -> Set<GridPoint> {
-        guard count > 0, columns >= 5, rows >= 5 else { return [] }
-        var interior: [GridPoint] = []
-        for x in 1 ..< (columns - 1) {
-            for y in 1 ..< (rows - 1) {
-                interior.append(GridPoint(x: x, y: y))
+            let colorTotal = chosen.colors.reduce(0) { $0 + (colorWeights[$1] ?? 1) }
+            var colorRoll = Int.random(in: 0 ..< colorTotal, using: &rng)
+            var color = chosen.colors[0]
+            for c in chosen.colors {
+                colorRoll -= colorWeights[c] ?? 1
+                if colorRoll < 0 {
+                    color = c
+                    break
+                }
             }
-        }
-        interior.shuffle(using: &rng)
-        var walls: Set<GridPoint> = []
-        for p in interior {
-            if walls.count >= count { break }
-            let tooClose = walls.contains { abs($0.x - p.x) <= 1 && abs($0.y - p.y) <= 1 }
-            if !tooClose {
-                walls.insert(p)
-            }
-        }
-        return walls
-    }
 
-    private static func validEntryOrigins(
-        shape: BlockShape,
-        color: BlockColor,
-        axisLock: BlockAxisLock,
-        gate: Gate,
-        level: ShiftLevel,
-        obstacles: Set<GridPoint>
-    ) -> [GridPoint] {
-        var origins: [GridPoint] = []
-        switch gate.edge {
-        case .top:
-            let y = level.rows - shape.height
-            let maxStart = gate.start + gate.length - shape.width
-            guard maxStart >= gate.start else { return [] }
-            for x in gate.start ... maxStart {
-                let origin = GridPoint(x: x, y: y)
-                if ShiftGame.canExit(
-                    shape: shape, color: color, axisLock: axisLock, at: origin, via: .top,
-                    level: level, obstacles: obstacles
-                ) {
-                    origins.append(origin)
-                }
-            }
-        case .bottom:
-            let y = 0
-            let maxStart = gate.start + gate.length - shape.width
-            guard maxStart >= gate.start else { return [] }
-            for x in gate.start ... maxStart {
-                let origin = GridPoint(x: x, y: y)
-                if ShiftGame.canExit(
-                    shape: shape, color: color, axisLock: axisLock, at: origin, via: .bottom,
-                    level: level, obstacles: obstacles
-                ) {
-                    origins.append(origin)
-                }
-            }
-        case .left:
-            let x = 0
-            let maxStart = gate.start + gate.length - shape.height
-            guard maxStart >= gate.start else { return [] }
-            for y in gate.start ... maxStart {
-                let origin = GridPoint(x: x, y: y)
-                if ShiftGame.canExit(
-                    shape: shape, color: color, axisLock: axisLock, at: origin, via: .left,
-                    level: level, obstacles: obstacles
-                ) {
-                    origins.append(origin)
-                }
-            }
-        case .right:
-            let x = level.columns - shape.width
-            let maxStart = gate.start + gate.length - shape.height
-            guard maxStart >= gate.start else { return [] }
-            for y in gate.start ... maxStart {
-                let origin = GridPoint(x: x, y: y)
-                if ShiftGame.canExit(
-                    shape: shape, color: color, axisLock: axisLock, at: origin, via: .right,
-                    level: level, obstacles: obstacles
-                ) {
-                    origins.append(origin)
-                }
-            }
-        }
-        return origins
-    }
-
-    private static func occupiedSet(
-        walls: Set<GridPoint>,
-        blocks: [Block],
-        excludingID: Int? = nil
-    ) -> Set<GridPoint> {
-        var result = walls
-        for b in blocks where b.id != excludingID {
-            for cell in b.cells {
-                result.insert(cell)
-            }
+            let block = Block(id: nextID, color: color, shape: chosen.shape, origin: chosen.origin)
+            nextID += 1
+            for p in block.cells { free.remove(p) }
+            result.append(Packed(block: block, zone: zone))
         }
         return result
     }
 
-    private static func canExitAnyEdge(
-        shape: BlockShape,
-        color: BlockColor,
-        axisLock: BlockAxisLock,
-        at origin: GridPoint,
-        level: ShiftLevel,
-        obstacles: Set<GridPoint>
-    ) -> Bool {
-        for edge in BoardEdge.allCases {
-            if ShiftGame.canExit(
-                shape: shape,
-                color: color,
-                axisLock: axisLock,
-                at: origin,
-                via: edge,
-                level: level,
-                obstacles: obstacles
-            ) {
-                return true
+    /// Recolors (or removes) visible blocks that could leave before anything else moves.
+    private static func removeImmediateExits(_ level: ShiftLevel, rng: inout SeededGenerator) -> ShiftLevel {
+        var current = level
+        for _ in 0 ..< 12 {
+            let exitable = ShiftSolver.immediatelyExitableBlocks(current)
+            guard let target = exitable.first,
+                  let index = current.initialBlocks.firstIndex(where: { $0.id == target })
+            else { return current }
+            var blocks = current.initialBlocks
+            let block = blocks[index]
+            let forced = Set(block.cells.compactMap { current.colorCells[$0] })
+            let alternatives = current.gates
+                .filter { $0.color != block.color && block.shape.span(along: $0.edge) <= $0.length }
+                .map(\.color)
+                .filter { forced.isEmpty || forced.contains($0) }
+                .shuffled(using: &rng)
+            var fixed = false
+            for color in alternatives {
+                blocks[index] = Block(id: block.id, color: color, shape: block.shape, origin: block.origin)
+                let trial = rebuilt(current, blocks: blocks, crates: current.crates, solution: [])
+                if !ShiftSolver.immediatelyExitableBlocks(trial).contains(block.id) {
+                    current = trial
+                    fixed = true
+                    break
+                }
+            }
+            if !fixed {
+                blocks.remove(at: index)
+                current = rebuilt(current, blocks: blocks, crates: current.crates, solution: [])
             }
         }
-        return false
+        return current
     }
 
-    private static func anyBlockCanImmediatelyExit(
-        blocks: [Block],
-        level: ShiftLevel
-    ) -> Bool {
-        for block in blocks {
-            let obstacles = occupiedSet(walls: level.walls, blocks: blocks, excludingID: block.id)
-            if canExitAnyEdge(
-                shape: block.shape,
-                color: block.color,
-                axisLock: block.axisLock,
-                at: block.origin,
-                level: level,
-                obstacles: obstacles
-            ) {
-                return true
+    // MARK: - Locks from the solution
+
+    /// Axis locks go to blocks whose whole solution runs along one axis; countdown locks to
+    /// blocks that don't need to move until several others have left.
+    private static func assignLocks(_ level: ShiftLevel, profile: Profile, rng: inout SeededGenerator) -> ShiftLevel {
+        var blocks = level.initialBlocks
+        let solution = level.solutionHint
+
+        if profile.maxAxisLocked > 0 {
+            var candidates: [(index: Int, lock: BlockAxisLock, moves: Int)] = []
+            for (i, block) in blocks.enumerated() {
+                let moves = solution.filter { $0.blockID == block.id }
+                guard let exit = moves.last?.exitedVia else { continue }
+                let horizontal = moves.allSatisfy { $0.from.y == $0.to.y }
+                let vertical = moves.allSatisfy { $0.from.x == $0.to.x }
+                if horizontal && !exit.isHorizontal {
+                    candidates.append((i, .horizontal, moves.count))
+                } else if vertical && exit.isHorizontal {
+                    candidates.append((i, .vertical, moves.count))
+                }
+            }
+            candidates.sort { $0.moves > $1.moves }
+            var placed = 0
+            for candidate in candidates where placed < profile.maxAxisLocked {
+                var trial = blocks
+                trial[candidate.index].axisLock = candidate.lock
+                let trialLevel = rebuilt(level, blocks: trial, crates: level.crates, solution: solution)
+                if replays(trialLevel, solution) {
+                    blocks = trial
+                    placed += 1
+                }
             }
         }
-        return false
+
+        if profile.maxCountdownLocks > 0 && profile.maxLockThreshold >= 2 {
+            var exitsBeforeFirstMove: [Int: Int] = [:]
+            var exits = 0
+            for move in solution {
+                if exitsBeforeFirstMove[move.blockID] == nil {
+                    exitsBeforeFirstMove[move.blockID] = exits
+                }
+                if move.exitedVia != nil { exits += 1 }
+            }
+            let eligible = blocks.indices
+                .filter { (exitsBeforeFirstMove[blocks[$0].id] ?? 0) >= 2 && blocks[$0].axisLock == .none }
+                .sorted { (exitsBeforeFirstMove[blocks[$0].id] ?? 0) > (exitsBeforeFirstMove[blocks[$1].id] ?? 0) }
+            var placed = 0
+            for index in eligible where placed < profile.maxCountdownLocks {
+                let maxAllowed = min(profile.maxLockThreshold, exitsBeforeFirstMove[blocks[index].id] ?? 0)
+                guard maxAllowed >= 2 else { continue }
+                blocks[index].lockCount = Int.random(in: 2 ... maxAllowed, using: &rng)
+                placed += 1
+            }
+        }
+
+        return rebuilt(level, blocks: blocks, crates: level.crates, solution: solution)
     }
 
-    private static func scoreCandidate(_ level: ShiftLevel) -> Int {
-        let game = ShiftGame(level: level)
-        var initiallyBlocked = 0
-        var occupiedCells = level.walls.count
-        var lockedComplications = 0
-        for block in game.blocks {
-            occupiedCells += block.shape.offsets.count
-            if block.axisLock != .none { lockedComplications += 1 }
-            if block.lockCount > 0 { lockedComplications += 1 }
-            let reachable = game.reachableOrigins(for: block.id)
-            let canReachAnyExit = reachable.contains { origin in
-                game.exitEdge(for: block.id, at: origin) != nil
-            }
-            if !canReachAnyExit {
-                initiallyBlocked += 1
-            }
-        }
-        return level.initialBlocks.count * 12
-            + initiallyBlocked * 46
-            + occupiedCells * 7
-            + lockedComplications * 20
-            + max(0, level.parMoves - level.initialBlocks.count) * 12
-    }
-
-    private static func verifySolvable(_ level: ShiftLevel) -> Bool {
-        var game = ShiftGame(level: level)
-        for move in level.solutionHint {
-            guard game.commitMove(blockID: move.blockID, to: move.to, exitVia: move.exitedVia) else {
-                return false
-            }
-        }
-        return game.isWon
-    }
+    // MARK: - Fallback
 
     private static func fallbackLevel(id: String) -> ShiftLevel {
         let gates = [

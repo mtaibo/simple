@@ -12,6 +12,8 @@ public struct ShiftGame: Equatable, Sendable {
     public private(set) var moves: Int
     public private(set) var clearedCount: Int
     private var history: [Snapshot]
+    /// Cells that never change: walls and everything outside the outline.
+    private let staticObstacles: Set<GridPoint>
 
     public init(level: ShiftLevel) {
         self.level = level
@@ -19,10 +21,11 @@ public struct ShiftGame: Equatable, Sendable {
         self.moves = 0
         self.clearedCount = 0
         self.history = []
+        self.staticObstacles = level.walls.union(level.voids)
     }
 
     public var isWon: Bool {
-        blocks.isEmpty
+        blocks.isEmpty && level.crates.allSatisfy { $0.isOpen(clearedCount: clearedCount) }
     }
 
     public var canUndo: Bool {
@@ -30,7 +33,18 @@ public struct ShiftGame: Equatable, Sendable {
     }
 
     public var totalBlocks: Int {
-        level.initialBlocks.count
+        level.totalBlockCount
+    }
+
+    /// Colors that still have a block somewhere, visible or hidden in a closed crate.
+    public var remainingColors: Set<BlockColor> {
+        var colors = Set(blocks.map(\.color))
+        for crate in level.crates where !crate.isOpen(clearedCount: clearedCount) {
+            for block in crate.blocks {
+                colors.insert(block.color)
+            }
+        }
+        return colors
     }
 
     public func block(id: Int) -> Block? {
@@ -45,13 +59,30 @@ public struct ShiftGame: Equatable, Sendable {
         max(0, block.lockCount - clearedCount)
     }
 
+    public func remainingLocks(for gate: Gate) -> Int {
+        max(0, gate.unlockAfter - clearedCount)
+    }
+
+    public func remainingLocks(for crate: Crate) -> Int {
+        max(0, crate.unlockAfter - clearedCount)
+    }
+
     public func isLocked(blockID: Int) -> Bool {
         guard let b = block(id: blockID) else { return false }
         return remainingLocks(for: b) > 0
     }
 
+    /// Everything a block can't enter: walls, voids, closed crates, other blocks and
+    /// color cells of another color (all color cells when `color` is nil).
     public func obstacleCells(excludingBlockID: Int? = nil) -> Set<GridPoint> {
-        var occupied = level.walls
+        let color = excludingBlockID.flatMap { block(id: $0)?.color }
+        var occupied = staticObstacles
+        for crate in level.crates where !crate.isOpen(clearedCount: clearedCount) {
+            occupied.formUnion(crate.cells)
+        }
+        for (cell, cellColor) in level.colorCells where cellColor != color {
+            occupied.insert(cell)
+        }
         for b in blocks where b.id != excludingBlockID {
             for cell in b.cells {
                 occupied.insert(cell)
@@ -204,10 +235,13 @@ public struct ShiftGame: Equatable, Sendable {
             at: point,
             via: edge,
             level: level,
+            clearedCount: clearedCount,
             obstacles: obstacles
         )
     }
 
+    /// A block exits when it touches `edge`, an open gate of its color covers its whole span there,
+    /// and nothing stands between its cells and the edge.
     internal static func canExit(
         shape: BlockShape,
         color: BlockColor,
@@ -215,6 +249,7 @@ public struct ShiftGame: Equatable, Sendable {
         at origin: GridPoint,
         via edge: BoardEdge,
         level: ShiftLevel,
+        clearedCount: Int,
         obstacles: Set<GridPoint>
     ) -> Bool {
         guard axisLock.allows(edge.outwardDirection) else { return false }
@@ -240,51 +275,25 @@ public struct ShiftGame: Equatable, Sendable {
         }
         guard isFlush else { return false }
 
+        let span: ClosedRange<Int>
         switch edge {
         case .top, .bottom:
-            let minX = cells.map(\.x).min() ?? 0
-            let maxX = cells.map(\.x).max() ?? 0
-            for x in minX ... maxX {
-                guard level.gateColor(on: edge, index: x) == color else { return false }
-            }
+            span = (cells.map(\.x).min() ?? 0) ... (cells.map(\.x).max() ?? 0)
         case .left, .right:
-            let minY = cells.map(\.y).min() ?? 0
-            let maxY = cells.map(\.y).max() ?? 0
-            for y in minY ... maxY {
-                guard level.gateColor(on: edge, index: y) == color else { return false }
-            }
+            span = (cells.map(\.y).min() ?? 0) ... (cells.map(\.y).max() ?? 0)
+        }
+        for index in span {
+            guard let gate = level.gate(on: edge, index: index),
+                  gate.color == color,
+                  gate.isOpen(clearedCount: clearedCount)
+            else { return false }
         }
 
         for cell in cells {
-            switch edge {
-            case .top:
-                if cell.y + 1 < level.rows {
-                    for ny in (cell.y + 1) ..< level.rows {
-                        let p = GridPoint(x: cell.x, y: ny)
-                        if !ownCells.contains(p) && obstacles.contains(p) { return false }
-                    }
-                }
-            case .bottom:
-                if cell.y > 0 {
-                    for ny in 0 ..< cell.y {
-                        let p = GridPoint(x: cell.x, y: ny)
-                        if !ownCells.contains(p) && obstacles.contains(p) { return false }
-                    }
-                }
-            case .right:
-                if cell.x + 1 < level.columns {
-                    for nx in (cell.x + 1) ..< level.columns {
-                        let p = GridPoint(x: nx, y: cell.y)
-                        if !ownCells.contains(p) && obstacles.contains(p) { return false }
-                    }
-                }
-            case .left:
-                if cell.x > 0 {
-                    for nx in 0 ..< cell.x {
-                        let p = GridPoint(x: nx, y: cell.y)
-                        if !ownCells.contains(p) && obstacles.contains(p) { return false }
-                    }
-                }
+            var probe = cell.stepped(edge.outwardDirection)
+            while level.isInBounds(probe) {
+                if !ownCells.contains(probe) && obstacles.contains(probe) { return false }
+                probe = probe.stepped(edge.outwardDirection)
             }
         }
 
@@ -326,6 +335,9 @@ public struct ShiftGame: Equatable, Sendable {
             blocks.remove(at: idx)
             moves += 1
             clearedCount += 1
+            for crate in level.crates where crate.unlockAfter == clearedCount {
+                blocks.append(contentsOf: crate.blocks)
+            }
             return true
         }
 
