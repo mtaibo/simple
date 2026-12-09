@@ -16,6 +16,8 @@ struct ShiftView: View {
     @State private var hud = ShiftHUDState(moves: 0, clearedBlocks: 0, totalBlocks: 0, canUndo: false, isWon: false)
     @State private var elapsedSeconds: Int = 0
     @State private var hasRecordedWin: Bool = false
+    /// Seed of the next free play map, generated while the current one is played.
+    @State private var nextFreePlaySeed: UInt64?
 
     init(mode: GameSessionMode) {
         self.initialMode = mode
@@ -185,9 +187,7 @@ struct ShiftView: View {
                 .ignoresSafeArea()
 
             VStack(spacing: 20) {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 44, weight: .semibold))
-                    .foregroundStyle(.tint)
+                starRow
 
                 VStack(spacing: 4) {
                     Text(winTitle)
@@ -196,6 +196,12 @@ struct ShiftView: View {
                     Text("\(hud.moves) mov · \(ShareFormatter.formatDuration(elapsedSeconds))")
                         .font(.subheadline.monospacedDigit())
                         .foregroundStyle(.secondary)
+
+                    if let level, earnedStars < 3 {
+                        Text("3 estrellas en \(ShareFormatter.formatDuration(level.starThresholds.three))")
+                            .font(.footnote.monospacedDigit())
+                            .foregroundStyle(.tertiary)
+                    }
                 }
 
                 VStack(spacing: 10) {
@@ -214,7 +220,7 @@ struct ShiftView: View {
 
                     case .freePlay(let difficulty, _):
                         Button {
-                            advance(to: .freePlay(difficulty: difficulty, seed: UInt64.random(in: 1 ... UInt64.max)))
+                            advance(to: .freePlay(difficulty: difficulty, seed: nextFreePlaySeed ?? UInt64.random(in: 1 ... UInt64.max)))
                         } label: {
                             Text("Otro mapa")
                                 .font(.headline)
@@ -280,6 +286,24 @@ struct ShiftView: View {
         }
     }
 
+    private var earnedStars: Int {
+        level?.stars(forSeconds: elapsedSeconds) ?? 1
+    }
+
+    /// Stars for the time taken: the timer only counts up, there is no limit.
+    private var starRow: some View {
+        HStack(spacing: 6) {
+            ForEach(0 ..< 3, id: \.self) { index in
+                Image(systemName: index < earnedStars ? "star.fill" : "star")
+                    .font(.system(size: index == 1 ? 40 : 32, weight: .semibold))
+                    .foregroundStyle(index < earnedStars ? Color.yellow : Color.secondary.opacity(0.4))
+                    .offset(y: index == 1 ? -6 : 0)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(earnedStars) de 3 estrellas")
+    }
+
     private var winTitle: String {
         switch mode {
         case .level: "Nivel completado"
@@ -323,8 +347,15 @@ struct ShiftView: View {
             scene = created
         }
         level = nextLevel
-        if case .level(let number) = nextMode {
+        switch nextMode {
+        case .level(let number):
             await ShiftLevelLoader.shared.prefetch(.level(number + 1))
+        case .freePlay(let difficulty, _):
+            let seed = UInt64.random(in: 1 ... UInt64.max)
+            nextFreePlaySeed = seed
+            await ShiftLevelLoader.shared.prefetch(.freePlay(difficulty: difficulty, seed: seed))
+        case .daily:
+            break
         }
     }
 

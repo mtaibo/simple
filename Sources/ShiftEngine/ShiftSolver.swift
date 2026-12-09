@@ -57,11 +57,14 @@ public enum ShiftSolver {
     /// color of the gate it leaves through. A block that could already reach a gate earlier is barred
     /// from that gate with probability `banChance`, so later it can only leave once the way is cleared.
     /// With probability `stuckChance` every block that could leave is barred at once, forcing a rearrangement.
+    /// After `maxRun` exits in a row with no rearrangement, every block that could leave is barred too,
+    /// so the player never gets a long free run (above all at the start, next to the gates).
     /// Gets unstuck like `solveRepairing`. The colored level is solvable with the returned moves.
     public static func peel(
         _ level: ShiftLevel,
         banChance: Double,
         stuckChance: Double = 0,
+        maxRun: Int = .max,
         rng: inout SeededGenerator,
         segmentBudget: Int = 700,
         maxRemovedShare: Double = 0.4
@@ -70,6 +73,7 @@ public enum ShiftSolver {
         return model.peel(
             banChance: banChance,
             stuckChance: stuckChance,
+            maxRun: maxRun,
             rng: &rng,
             segmentBudget: segmentBudget,
             maxRemoved: Int(Double(model.blocks.count) * maxRemovedShare)
@@ -540,6 +544,7 @@ private struct Model {
     mutating func peel(
         banChance: Double,
         stuckChance: Double,
+        maxRun: Int,
         rng: inout SeededGenerator,
         segmentBudget: Int,
         maxRemoved: Int
@@ -553,9 +558,11 @@ private struct Model {
         var gateOf: [Int: Int] = [:]
         var moves: [ShiftMove] = []
         var expanded = 0
+        var run = 0
         var total: Int { blocks.count - removed.count }
 
         func record(exit b: Int, origin: Int16, option: ExitOption) {
+            run += 1
             moves.append(ShiftMove(
                 blockID: blocks[b].id,
                 from: blocks[b].origins[Int(state[b])],
@@ -568,6 +575,7 @@ private struct Model {
         }
 
         func applyPath(_ path: [(block: Int, to: Int16)]) {
+            if !path.isEmpty { run = 0 }
             for (b, to) in path {
                 moves.append(ShiftMove(
                     blockID: blocks[b].id,
@@ -598,8 +606,10 @@ private struct Model {
             }
 
             var allowed = options.filter { !banned[$0.block].contains($0.option.gateID) }
-            // Sometimes bar everything that could leave now: the player will have to rearrange first.
-            if !allowed.isEmpty, cleared > 0, Double.random(in: 0 ..< 1, using: &rng) < stuckChance {
+            // Sometimes bar everything that could leave now (always after a long free run): the player
+            // will have to rearrange first.
+            let forceStuck = run >= maxRun || (cleared > 0 && Double.random(in: 0 ..< 1, using: &rng) < stuckChance)
+            if !allowed.isEmpty, forceStuck {
                 for option in options {
                     banned[option.block].insert(option.option.gateID)
                 }

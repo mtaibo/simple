@@ -5,6 +5,14 @@ import SimpleCore
 /// `ShiftSolver`. Several candidates are generated per level and the one matching the level's
 /// target difficulty is kept.
 public enum ShiftGenerator {
+    /// The handicaps a level can feature. Each level picks only a few and uses them fully, so it is
+    /// hard because the board must be rearranged, not because every rule shows up at once.
+    public enum Mechanic: CaseIterable, Sendable {
+        case axisLock, countdownLock, frozenGate, colorCell, crate
+
+        static let spaceTaking: Set<Mechanic> = [.axisLock, .colorCell, .crate]
+    }
+
     /// Everything that shapes a level. Campaign levels grow along a continuous curve; every fifth
     /// level is a difficulty spike.
     public struct Profile: Sendable {
@@ -16,12 +24,21 @@ public enum ShiftGenerator {
         var families: [(family: BlockShape.Family, weight: Int)]
         var notches: Int
         var walls: Int
-        var colorCellGroups: Int
-        var frozenGates: Int
-        var crates: Int
-        var maxAxisLocked: Int
-        var maxCountdownLocks: Int
-        var maxLockThreshold: Int
+        /// 0 is the first campaign level, 0.7 the medium tier, 1 the hard tier.
+        var intensity: Double
+        /// Mechanics this level may feature, and how many of them it picks.
+        var mechanicPool: [Mechanic]
+        var mechanicBudget: ClosedRange<Int>
+        /// Always featured (the level that introduces it).
+        var forcedMechanic: Mechanic?
+        /// Recently introduced mechanics, more likely to be picked.
+        var recentMechanics: Set<Mechanic> = []
+        var colorCellGroups = 0
+        var frozenGates = 0
+        var crates = 0
+        var maxAxisLocked = 0
+        var maxCountdownLocks = 0
+        var maxLockThreshold = 0
         var gateLengths: ClosedRange<Int>
         var candidates: Int
         /// 0…1: which solvable candidate to keep, from easiest to hardest.
@@ -30,6 +47,8 @@ public enum ShiftGenerator {
         var banChance: Double
         /// 0…1: chance of forcing a point where nothing can leave until the board is rearranged.
         var stuckChance: Double
+        /// Most blocks that may leave in a row before the board has to be rearranged.
+        var maxRun: Int
         var isHard: Bool
     }
 
@@ -41,6 +60,11 @@ public enum ShiftGenerator {
         public static let frozenGate = 11
         public static let colorCell = 16
         public static let crate = 21
+
+        static let order: [(Mechanic, Int)] = [
+            (.axisLock, axisLock), (.countdownLock, countdownLock), (.frozenGate, frozenGate),
+            (.colorCell, colorCell), (.crate, crate),
+        ]
     }
 
     public static func isHardLevel(_ number: Int) -> Bool {
@@ -55,71 +79,91 @@ public enum ShiftGenerator {
 
     public static func daily(day: DayKey) -> ShiftLevel {
         let seed = DailySeed.seed(for: .shift, day: day)
-        var profile = profile(forLevel: 24)
-        profile.isHard = false
+        let profile = profile(intensity: intensity(for: .medium), pool: Mechanic.allCases, spike: false)
         return generate(id: "shift-daily-\(day.isoString)", seed: seed, profile: profile)
     }
 
     public static func freePlay(difficulty: FreePlayDifficulty, seed: UInt64) -> ShiftLevel {
-        let profile: Profile
+        let pool: [Mechanic] = difficulty == .easy ? [.axisLock, .countdownLock, .frozenGate, .colorCell] : Mechanic.allCases
+        let profile = profile(intensity: intensity(for: difficulty), pool: pool, spike: false)
+        return generate(id: "shift-free-\(difficulty.rawValue)-\(seed)", seed: seed, profile: profile)
+    }
+
+    /// Free play and daily tiers on the campaign's intensity scale.
+    public static func intensity(for difficulty: FreePlayDifficulty) -> Double {
         switch difficulty {
-        case .easy:
-            profile = Self.profile(forLevel: 7)
-        case .medium:
-            profile = Self.profile(forLevel: 18)
-        case .hard:
-            profile = Self.profile(forLevel: 35)
+        case .easy: 0.25
+        case .medium: 0.45
+        case .hard: 1.0
         }
-        var adjusted = profile
-        adjusted.isHard = false
-        return generate(id: "shift-free-\(difficulty.rawValue)-\(seed)", seed: seed, profile: adjusted)
     }
 
     // MARK: - Progression
 
-    public static func profile(forLevel n: Int) -> Profile {
-        let hard = isHardLevel(n)
-        let t = min(1.0, Double(n - 1) / 40.0)
+    /// Levels 1–10 teach (up to the easy tier), 10–30 climb to the medium tier, 30–60 to the hard tier.
+    public static func campaignIntensity(_ n: Int) -> Double {
+        let n = Double(max(1, n))
+        if n <= 10 { return (n - 1) / 9 * 0.25 }
+        if n <= 30 { return 0.25 + (n - 10) / 20 * 0.45 }
+        return min(1.0, 0.7 + (n - 30) / 30 * 0.3)
+    }
 
-        var columns = 5 + Int((t * 4).rounded())
-        var rows = min(12, columns + 2 + (n >= 15 ? 1 : 0))
-        if hard {
+    public static func profile(forLevel n: Int) -> Profile {
+        let pool = Introduces.order.filter { n >= $0.1 }.map(\.0)
+        var profile = profile(intensity: campaignIntensity(n), pool: pool, spike: isHardLevel(n))
+        profile.forcedMechanic = Introduces.order.first { $0.1 == n }?.0
+        profile.recentMechanics = Set(Introduces.order.filter { n >= $0.1 && n < $0.1 + 4 }.map(\.0))
+        profile.notches = n >= Introduces.outline ? max(1, profile.notches) : 0
+        return profile
+    }
+
+    static func profile(intensity base: Double, pool: [Mechanic], spike: Bool) -> Profile {
+        // The spike grows with the level: small early on, where the curve is still gentle.
+        let x = spike ? min(1.0, base + 0.05 + 0.07 * base) : base
+        let sizeT = min(1.0, x / 0.45)
+
+        var columns = 5 + Int((sizeT * 4).rounded())
+        var rows = min(12, columns + 2 + (x >= 0.3 ? 1 : 0))
+        if spike {
             rows = min(12, rows + 1)
-            if n >= 25 { columns = min(9, columns + 1) }
+            if x >= 0.5 { columns = min(9, columns + 1) }
         }
 
-        let colorCount: Int = switch n {
-        case ..<4: 3
-        case ..<10: 4
-        case ..<20: 5
+        let colorCount: Int = switch x {
+        case ..<0.06: 3
+        case ..<0.2: 4
+        case ..<0.45: 5
         default: 6
         }
 
-        var density = 0.72 + 0.17 * min(1.0, Double(n - 1) / 24.0)
-        if hard { density += 0.04 }
-        density = min(0.94, density)
+        // Past ~0.89 the peel has to remove blocks to stay solvable, which makes levels easier.
+        var density = 0.72 + 0.17 * min(1.0, x / 0.5)
+        if spike { density += 0.01 }
+        density = min(0.9, density)
 
         var families: [(family: BlockShape.Family, weight: Int)] = [
-            (.mono, n < 8 ? 3 : 1), (.domino, 5), (.tromino, 4), (.trominoL, 4), (.square, 4),
+            (.mono, x < 0.15 ? 3 : 1), (.domino, 5), (.tromino, 4), (.trominoL, 4), (.square, 4),
         ]
-        if n >= 3 {
+        if x >= 0.05 {
             families += [(.tetrominoI, 2), (.tetrominoL, 4), (.tetrominoT, 3), (.tetrominoS, 2)]
         }
-        if n >= 8 {
-            let w = min(4, 1 + (n - 8) / 6)
+        if x >= 0.15 {
+            let w = min(4, 1 + Int((x - 0.15) / 0.15))
             families += [
                 (.pentominoL, w), (.pentominoP, w), (.pentominoPlus, w),
                 (.pentominoT, max(1, w - 1)), (.pentominoU, max(1, w - 1)), (.pentominoV, max(1, w - 1)),
             ]
         }
-        if n >= 12 {
-            families += [(.rect2x3, min(4, 1 + (n - 12) / 6))]
+        if x >= 0.25 {
+            families += [(.rect2x3, min(4, 1 + Int((x - 0.25) / 0.15)))]
         }
 
-        func ramp(from start: Int, step: Int, max cap: Int) -> Int {
-            guard n >= start else { return 0 }
-            return min(cap, 1 + (n - start) / step)
+        let budget: ClosedRange<Int> = switch x {
+        case ..<0.3: 1 ... 1
+        case ..<0.9: 1 ... 2
+        default: 2 ... 3
         }
+        let spikeBudget = spike ? min(3, budget.lowerBound + 1) ... min(3, budget.upperBound + 1) : budget
 
         var profile = Profile(
             columns: columns,
@@ -127,62 +171,176 @@ public enum ShiftGenerator {
             colorCount: colorCount,
             density: density,
             families: families,
-            notches: ramp(from: Introduces.outline, step: 6, max: 4),
-            walls: n >= 10 ? 1 : 0,
-            colorCellGroups: ramp(from: Introduces.colorCell, step: 12, max: 2),
-            frozenGates: ramp(from: Introduces.frozenGate, step: 8, max: 3),
-            crates: ramp(from: Introduces.crate, step: 12, max: 2),
-            maxAxisLocked: ramp(from: Introduces.axisLock, step: 10, max: 3),
-            maxCountdownLocks: ramp(from: Introduces.countdownLock, step: 10, max: 3),
-            maxLockThreshold: n >= Introduces.countdownLock ? min(8, 3 + (n - Introduces.countdownLock) / 6) : 0,
-            gateLengths: n < 8 ? 2 ... 3 : 2 ... 4,
-            candidates: 6,
-            pick: 0.75,
-            banChance: 0.35 + 0.5 * min(1.0, Double(n - 1) / 30.0),
-            stuckChance: 0.1 + 0.45 * min(1.0, Double(n - 1) / 30.0),
-            isHard: hard
+            notches: x < 0.12 ? 0 : min(4, 1 + Int((x - 0.12) / 0.2)),
+            walls: x >= 0.2 ? 1 : 0,
+            intensity: x,
+            mechanicPool: pool,
+            mechanicBudget: spikeBudget,
+            gateLengths: x < 0.15 ? 2 ... 3 : 2 ... 4,
+            candidates: 6 + Int((x * 4).rounded()),
+            pick: 0.45 + 0.55 * x * x,
+            banChance: min(0.9, 0.35 + 0.55 * x),
+            stuckChance: min(0.6, 0.1 + 0.5 * x),
+            maxRun: x < 0.3 ? 4 : 3,
+            isHard: spike
         )
-        if hard {
-            profile.candidates = 9
-            profile.pick = 1.0
-            profile.banChance = min(0.95, profile.banChance + 0.15)
-            profile.stuckChance = min(0.8, profile.stuckChance + 0.2)
-            if n >= Introduces.frozenGate { profile.frozenGates = min(4, profile.frozenGates + 1) }
-            if n >= Introduces.crate { profile.crates = min(3, profile.crates + 1) }
+        if spike || x >= 0.95 {
+            profile.candidates += 4
+            profile.pick = spike ? 1.0 : 0.9
         }
         return profile
+    }
+
+    /// Picks the featured mechanics and sets how strongly each one is used.
+    static func featuring(_ profile: Profile, rng: inout SeededGenerator) -> Profile {
+        var working = profile
+        let pool = profile.mechanicPool
+        guard !pool.isEmpty else { return working }
+        let count = min(pool.count, Int.random(in: profile.mechanicBudget, using: &rng))
+        var chosen: [Mechanic] = profile.forcedMechanic.map { [$0] } ?? []
+        var remaining = pool.filter { !chosen.contains($0) }
+        if chosen.contains(where: { Mechanic.spaceTaking.contains($0) }) {
+            remaining.removeAll { Mechanic.spaceTaking.contains($0) }
+        }
+        while chosen.count < count, !remaining.isEmpty {
+            let weights = remaining.map { profile.recentMechanics.contains($0) ? 3 : 1 }
+            var roll = Int.random(in: 0 ..< weights.reduce(0, +), using: &rng)
+            var index = 0
+            for (i, w) in weights.enumerated() {
+                roll -= w
+                if roll < 0 { index = i; break }
+            }
+            let picked = remaining.remove(at: index)
+            chosen.append(picked)
+            // Rails, color cells and crates all take room on a crowded board; together they leave
+            // too little to rearrange, so a level features at most one of them.
+            if Mechanic.spaceTaking.contains(picked) {
+                remaining.removeAll { Mechanic.spaceTaking.contains($0) }
+            }
+        }
+
+        let x = profile.intensity
+        for mechanic in chosen {
+            switch mechanic {
+            case .axisLock:
+                working.maxAxisLocked = 2 + Int((3 * x).rounded())
+            case .countdownLock:
+                working.maxCountdownLocks = 2 + Int((2 * x).rounded())
+                working.maxLockThreshold = 3 + Int((4 * x).rounded())
+            case .frozenGate:
+                working.frozenGates = 1 + Int((2 * x).rounded())
+            case .colorCell:
+                working.colorCellGroups = 1 + Int((2 * x).rounded())
+            case .crate:
+                working.crates = (x >= 0.85 || profile.isHard) ? 2 : 1
+            }
+        }
+        return working
     }
 
     // MARK: - Generation
 
     private struct Candidate {
         let level: ShiftLevel
+        let solve: ShiftSolveResult
         let difficulty: Double
+        /// Blocks that can leave right at the start, before anything is rearranged.
+        let opening: Int
     }
 
-    private static func generate(id: String, seed: UInt64, profile: Profile) -> ShiftLevel {
-        var working = profile
+    /// Written from several threads, each to its own slot.
+    private final class Slots: @unchecked Sendable {
+        var items: [Candidate?]
+        init(count: Int) { items = Array(repeating: nil, count: count) }
+    }
+
+    /// Least rearranging a level must ask for at its intensity: below it a candidate only counts if
+    /// nothing better turns up.
+    private static func meetsFloor(_ candidate: Candidate, profile: Profile) -> Bool {
+        let x = profile.intensity
+        let minShuffles = Int((2 + 12 * x).rounded())
+        let minDepth = x >= 0.9 ? 4 : (x >= 0.3 ? 2 : 1)
+        return candidate.solve.shuffleMoves >= minShuffles
+            && candidate.solve.maxShuffleDepth >= minDepth
+            && candidate.opening <= profile.maxRun
+    }
+
+    static func generate(id: String, seed: UInt64, profile: Profile) -> ShiftLevel {
+        var mechanicRNG = SeededGenerator(seed: seed ^ 0xA076_1D64_78BD_642F)
+        var working = featuring(profile, rng: &mechanicRNG)
+        let batchSize = max(2, min(8, ProcessInfo.processInfo.activeProcessorCount))
         for relax in 0 ..< 4 {
+            // Candidates are independent and seeded by their attempt number, so building them in
+            // parallel batches and reading them in order keeps the level deterministic.
             var solvable: [Candidate] = []
-            let attempts = working.candidates * 3
-            for attempt in 0 ..< attempts {
-                var rng = SeededGenerator(
-                    seed: seed &+ UInt64(relax &* 1_000 &+ attempt) &* 0x9E37_79B9_7F4A_7C15
-                )
-                if let candidate = buildCandidate(id: id, profile: working, rng: &rng) {
-                    solvable.append(candidate)
-                    if solvable.count >= working.candidates { break }
+            let attempts = working.candidates * 4
+            let wanted = max(3, working.candidates / 2)
+            var next = 0
+            while next < attempts {
+                let count = min(batchSize, attempts - next)
+                let first = next
+                let slots = Slots(count: count)
+                let batchProfile = working
+                DispatchQueue.concurrentPerform(iterations: count) { i in
+                    var rng = SeededGenerator(
+                        seed: seed &+ UInt64(relax &* 1_000 &+ first &+ i) &* 0x9E37_79B9_7F4A_7C15
+                    )
+                    slots.items[i] = buildCandidate(id: id, profile: batchProfile, rng: &rng)
                 }
+                solvable += slots.items.compactMap { $0 }
+                next += count
+                if solvable.filter({ meetsFloor($0, profile: working) }).count >= wanted { break }
             }
             if !solvable.isEmpty {
-                let sorted = solvable.sorted { $0.difficulty < $1.difficulty }
-                let index = Int((Double(sorted.count - 1) * working.pick).rounded())
-                return sorted[index].level
+                let qualified = solvable.filter { meetsFloor($0, profile: working) }
+                let calm = solvable.filter { $0.opening <= working.maxRun }
+                let pool = (!qualified.isEmpty ? qualified : (!calm.isEmpty ? calm : solvable))
+                    .sorted { $0.difficulty < $1.difficulty }
+                let chosen = pool[Int((Double(pool.count - 1) * working.pick).rounded())]
+                var rng = SeededGenerator(seed: seed ^ 0x5851_F42D_4C95_7F2D)
+                return finish(chosen, profile: working, rng: &rng)
             }
             working.density -= 0.05
             working.crates = max(0, working.crates - 1)
         }
         return fallbackLevel(id: id)
+    }
+
+    /// Calms the opening, adds the countdown locks and sets the solution and target time.
+    private static func finish(_ candidate: Candidate, profile: Profile, rng: inout SeededGenerator) -> ShiftLevel {
+        var (level, solve) = calmOpening(candidate.level, base: candidate.solve, maxRun: profile.maxRun, rng: &rng)
+        (level, solve) = assignLocks(level, base: solve, profile: profile, rng: &rng)
+        if !replays(level, solve.moves) {
+            level = candidate.level
+            solve = candidate.solve
+        }
+        return rebuilt(level, blocks: level.initialBlocks, crates: level.crates, solution: solve.moves,
+                       targetSeconds: targetSeconds(level, solve))
+    }
+
+    /// What a good player needs: a short look, a drag per exit, and thinking time per rearrangement.
+    static func targetSeconds(_ level: ShiftLevel, _ solve: ShiftSolveResult) -> Int {
+        let raw = 6 + 1.5 * Double(level.totalBlockCount) + 2.0 * Double(solve.shuffleMoves) + 3.0 * Double(solve.stuckPoints)
+        return max(10, Int((raw / 5).rounded()) * 5)
+    }
+
+    /// A change after the candidate was chosen (a lock, a recolor) may not make the level easier.
+    static func isEasier(_ result: ShiftSolveResult, than base: ShiftSolveResult) -> Bool {
+        Double(result.shuffleMoves) < Double(base.shuffleMoves) * 0.85 || result.maxShuffleDepth < base.maxShuffleDepth - 1
+    }
+
+    static func openingRun(_ moves: [ShiftMove]) -> Int {
+        moves.prefix { $0.exitedVia != nil }.count
+    }
+
+    static func longestRun(_ moves: [ShiftMove]) -> Int {
+        var best = 0
+        var current = 0
+        for move in moves {
+            current = move.exitedVia == nil ? 0 : current + 1
+            best = max(best, current)
+        }
+        return best
     }
 
     private static func buildCandidate(id: String, profile: Profile, rng: inout SeededGenerator) -> Candidate? {
@@ -227,8 +385,6 @@ public enum ShiftGenerator {
         )
         guard !packed.isEmpty else { return nil }
 
-        let usedGates = gates
-
         let visibleCount = packed.filter { $0.zone == 0 }.count
         let totalCount = packed.count
         guard visibleCount >= 4 else { return nil }
@@ -251,13 +407,13 @@ public enum ShiftGenerator {
         packed.removeAll { $0.zone != 0 && !crateZoneIDs.contains($0.zone) }
 
         // Frozen gates: a few gates open only after some blocks have left.
-        var finalGates = usedGates
+        var finalGates = gates
         if profile.frozenGates > 0 {
-            let frozenIDs = Set(usedGates.shuffled(using: &rng).prefix(min(profile.frozenGates, usedGates.count - 1)).map(\.id))
-            finalGates = usedGates.map { gate in
+            let frozenIDs = Set(gates.shuffled(using: &rng).prefix(min(profile.frozenGates, gates.count - 1)).map(\.id))
+            finalGates = gates.map { gate in
                 guard frozenIDs.contains(gate.id) else { return gate }
-                let low = max(1, Int(Double(totalCount) * 0.12))
-                let high = max(low, Int(Double(totalCount) * 0.4))
+                let low = max(2, Int(Double(totalCount) * 0.15))
+                let high = max(low, Int(Double(totalCount) * 0.45))
                 return Gate(
                     id: gate.id, edge: gate.edge, start: gate.start, length: gate.length,
                     color: gate.color, unlockAfter: Int.random(in: low ... high, using: &rng)
@@ -265,7 +421,10 @@ public enum ShiftGenerator {
             }
         }
 
-        let visibleBlocks = packed.filter { $0.zone == 0 }.map(\.block)
+        var visibleBlocks = packed.filter { $0.zone == 0 }.map(\.block)
+        if profile.maxAxisLocked > 0 {
+            visibleBlocks = placingRails(visibleBlocks, gates: finalGates, count: profile.maxAxisLocked, rng: &rng)
+        }
         var level = ShiftLevel(
             id: id, columns: columns, rows: rows, walls: walls, voids: voids,
             colorCells: colorCells, gates: finalGates, crates: crates,
@@ -273,17 +432,17 @@ public enum ShiftGenerator {
         )
 
         // Colors come from peeling: each block takes the color of the gate it leaves through.
-        guard let peel = ShiftSolver.peel(level, banChance: profile.banChance, stuckChance: profile.stuckChance, rng: &rng) else { return nil }
+        guard let peel = ShiftSolver.peel(
+            level, banChance: profile.banChance, stuckChance: profile.stuckChance,
+            maxRun: profile.maxRun, rng: &rng
+        ) else { return nil }
         level = applying(peel.repair, to: level)
         level = recolored(level, gateOf: peel.gateOf)
         guard level.initialBlocks.count >= 4, level.gates.count >= 2, replays(level, peel.moves) else {
             return nil
         }
-        let solved = (moves: peel.moves, ())
-        level = rebuilt(level, blocks: level.initialBlocks, crates: level.crates, solution: solved.moves)
-        level = assignLocks(level, profile: profile, rng: &rng)
-        guard let final = ShiftSolver.solve(level), replays(level, final.moves) else { return nil }
-        level = rebuilt(level, blocks: level.initialBlocks, crates: level.crates, solution: final.moves)
+        guard let solve = ShiftSolver.solve(level), replays(level, solve.moves) else { return nil }
+        level = rebuilt(level, blocks: level.initialBlocks, crates: level.crates, solution: solve.moves)
 
         // Keep the board looking full: drop candidates the repair emptied too much.
         let visibleArea = zoneOf.values.filter { $0 == 0 }.count
@@ -291,13 +450,17 @@ public enum ShiftGenerator {
         let occupancy = Double(coveredCells) / Double(max(1, visibleArea + removedCrateArea(level, crateRects)))
         guard occupancy >= profile.density - 0.12 else { return nil }
 
-        let difficulty = Double(final.shuffleMoves) * 3
-            + Double(final.maxShuffleDepth) * 8
-            + Double(final.stuckPoints) * 5
-            + log2(Double(max(1, final.expandedStates))) * 4
+        let opening = openingRun(solve.moves)
+        let longest = longestRun(solve.moves)
+        let difficulty = Double(solve.shuffleMoves) * 3
+            + Double(solve.maxShuffleDepth) * 14
+            + Double(solve.stuckPoints) * 4
+            + log2(Double(max(1, solve.expandedStates))) * 8
             + Double(level.totalBlockCount)
             + occupancy * 20
-        return Candidate(level: level, difficulty: difficulty)
+            - Double(max(0, opening - profile.maxRun)) * 12
+            - Double(max(0, longest - profile.maxRun - 2)) * 5
+        return Candidate(level: level, solve: solve, difficulty: difficulty, opening: opening)
     }
 
     /// Area of crates that were dropped (emptied by the repair): it became visible board.
@@ -306,11 +469,15 @@ public enum ShiftGenerator {
             .reduce(0) { $0 + $1.width * $1.height }
     }
 
-    private static func rebuilt(_ level: ShiftLevel, blocks: [Block], crates: [Crate], gates: [Gate]? = nil, solution: [ShiftMove]) -> ShiftLevel {
+    private static func rebuilt(
+        _ level: ShiftLevel, blocks: [Block], crates: [Crate], gates: [Gate]? = nil,
+        solution: [ShiftMove], targetSeconds: Int = 0
+    ) -> ShiftLevel {
         ShiftLevel(
             id: level.id, columns: level.columns, rows: level.rows, walls: level.walls, voids: level.voids,
             colorCells: level.colorCells, gates: gates ?? level.gates, crates: crates,
-            initialBlocks: blocks, parMoves: max(1, solution.count), solutionHint: solution, isHard: level.isHard
+            initialBlocks: blocks, parMoves: max(1, solution.count), solutionHint: solution, isHard: level.isHard,
+            targetSeconds: targetSeconds
         )
     }
 
@@ -337,7 +504,10 @@ public enum ShiftGenerator {
         let colorOfGate = Dictionary(uniqueKeysWithValues: level.gates.map { ($0.id, $0.color) })
         func paint(_ block: Block) -> Block {
             let color = gateOf[block.id].flatMap { colorOfGate[$0] } ?? block.color
-            return Block(id: block.id, color: color, shape: block.shape, origin: block.origin)
+            return Block(
+                id: block.id, color: color, shape: block.shape, origin: block.origin,
+                axisLock: block.axisLock, lockCount: block.lockCount
+            )
         }
         let blocks = level.initialBlocks.map(paint)
         let crates = level.crates.map { crate in
@@ -658,96 +828,122 @@ public enum ShiftGenerator {
         return result
     }
 
-    /// Recolors (or removes) visible blocks that could leave before anything else moves.
-    private static func removeImmediateExits(_ level: ShiftLevel, rng: inout SeededGenerator) -> ShiftLevel {
-        var current = level
-        for _ in 0 ..< 12 {
-            let exitable = ShiftSolver.immediatelyExitableBlocks(current)
-            guard let target = exitable.first,
-                  let index = current.initialBlocks.firstIndex(where: { $0.id == target })
-            else { return current }
-            var blocks = current.initialBlocks
-            let block = blocks[index]
-            let forced = Set(block.cells.compactMap { current.colorCells[$0] })
-            let alternatives = current.gates
-                .filter { $0.color != block.color && block.shape.span(along: $0.edge) <= $0.length }
-                .map(\.color)
-                .filter { forced.isEmpty || forced.contains($0) }
-                .shuffled(using: &rng)
-            var fixed = false
-            for color in alternatives {
-                blocks[index] = Block(id: block.id, color: color, shape: block.shape, origin: block.origin)
-                let trial = rebuilt(current, blocks: blocks, crates: current.crates, solution: [])
-                if !ShiftSolver.immediatelyExitableBlocks(trial).contains(block.id) {
-                    current = trial
-                    fixed = true
-                    break
-                }
-            }
-            if !fixed {
-                blocks.remove(at: index)
-                current = rebuilt(current, blocks: blocks, crates: current.crates, solution: [])
+    // MARK: - Locks
+
+    /// Rails (axis locks) go on blocks lined up with a gate on that axis before the level is peeled, so
+    /// the solution is built around them: they can't be pushed aside and their lane has to be cleared.
+    private static func placingRails(_ blocks: [Block], gates: [Gate], count: Int, rng: inout SeededGenerator) -> [Block] {
+        var result = blocks
+        var candidates: [(index: Int, lock: BlockAxisLock)] = []
+        for (i, block) in blocks.enumerated() {
+            let cells = block.cells
+            let xs = Set(cells.map(\.x))
+            let ys = Set(cells.map(\.y))
+            let vertical = gates.contains { $0.edge.isHorizontal && xs.allSatisfy($0.contains(index:)) }
+            let horizontal = gates.contains { !$0.edge.isHorizontal && ys.allSatisfy($0.contains(index:)) }
+            // Long side along the rail reads better: a 1×3 bar on a vertical rail, not across it.
+            if vertical && (!horizontal || block.shape.height >= block.shape.width) {
+                candidates.append((i, .vertical))
+            } else if horizontal {
+                candidates.append((i, .horizontal))
             }
         }
-        return current
+        for candidate in candidates.shuffled(using: &rng).prefix(count) {
+            result[candidate.index].axisLock = candidate.lock
+        }
+        return result
     }
 
-    // MARK: - Locks from the solution
-
-    /// Axis locks go to blocks whose whole solution runs along one axis; countdown locks to
-    /// blocks that don't need to move until several others have left.
-    private static func assignLocks(_ level: ShiftLevel, profile: Profile, rng: inout SeededGenerator) -> ShiftLevel {
-        var blocks = level.initialBlocks
-        let solution = level.solutionHint
-
-        if profile.maxAxisLocked > 0 {
-            var candidates: [(index: Int, lock: BlockAxisLock, moves: Int)] = []
-            for (i, block) in blocks.enumerated() {
-                let moves = solution.filter { $0.blockID == block.id }
-                guard let exit = moves.last?.exitedVia else { continue }
-                let horizontal = moves.allSatisfy { $0.from.y == $0.to.y }
-                let vertical = moves.allSatisfy { $0.from.x == $0.to.x }
-                if horizontal && !exit.isHorizontal {
-                    candidates.append((i, .horizontal, moves.count))
-                } else if vertical && exit.isHorizontal {
-                    candidates.append((i, .vertical, moves.count))
+    /// Recolors blocks of the opening run (the ones that can leave right away) to another gate while
+    /// the run is longer than `maxRun`, keeping only changes that leave the level solvable.
+    private static func calmOpening(
+        _ level: ShiftLevel, base: ShiftSolveResult, maxRun: Int, rng: inout SeededGenerator
+    ) -> (ShiftLevel, ShiftSolveResult) {
+        var current = level
+        var solve = base
+        var trials = 0
+        while openingRun(solve.moves) > maxRun, trials < 20 {
+            let opening = openingRun(solve.moves)
+            var improved = false
+            for id in solve.moves.prefix(opening).map(\.blockID).reversed() {
+                guard let index = current.initialBlocks.firstIndex(where: { $0.id == id }) else { continue }
+                let block = current.initialBlocks[index]
+                guard block.axisLock == .none,
+                      current.initialBlocks.contains(where: { $0.id != id && $0.color == block.color }) else { continue }
+                let forced = Set(block.cells.compactMap { current.colorCells[$0] })
+                guard forced.isEmpty else { continue }
+                let alternatives = current.gates
+                    .filter { $0.color != block.color && block.shape.span(along: $0.edge) <= $0.length }
+                    .map(\.color)
+                    .shuffled(using: &rng)
+                for color in alternatives.prefix(3) {
+                    trials += 1
+                    var blocks = current.initialBlocks
+                    blocks[index] = Block(id: block.id, color: color, shape: block.shape, origin: block.origin)
+                    let trial = rebuilt(current, blocks: blocks, crates: current.crates, solution: [])
+                    if let result = ShiftSolver.solve(trial, segmentBudget: 3_000, totalBudget: 25_000),
+                       openingRun(result.moves) < opening, !isEasier(result, than: solve),
+                       replays(trial, result.moves) {
+                        current = trial
+                        solve = result
+                        improved = true
+                        break
+                    }
                 }
+                if improved || trials >= 20 { break }
             }
-            candidates.sort { $0.moves > $1.moves }
+            if !improved { break }
+        }
+        return (current, solve)
+    }
+
+    /// Countdown locks go on blocks the solution moves early (first the ones that leave right at the
+    /// start, next to their gate), so the opening has to be played differently; each one is kept only
+    /// if the level stays solvable.
+    private static func assignLocks(
+        _ level: ShiftLevel, base: ShiftSolveResult, profile: Profile, rng: inout SeededGenerator
+    ) -> (ShiftLevel, ShiftSolveResult) {
+        var current = level
+        var solve = base
+
+        func trySolve(_ blocks: [Block]) -> (ShiftLevel, ShiftSolveResult)? {
+            let trial = rebuilt(current, blocks: blocks, crates: current.crates, solution: [])
+            guard let result = ShiftSolver.solve(trial, segmentBudget: 3_000, totalBudget: 25_000),
+                  !isEasier(result, than: solve), replays(trial, result.moves) else { return nil }
+            return (trial, result)
+        }
+
+        if profile.maxCountdownLocks > 0, profile.maxLockThreshold >= 2 {
+            var exitsBefore: [Int: Int] = [:]
+            var exits = 0
+            for move in solve.moves {
+                if exitsBefore[move.blockID] == nil { exitsBefore[move.blockID] = exits }
+                if move.exitedVia != nil { exits += 1 }
+            }
+            let total = current.totalBlockCount
+            let candidates = current.initialBlocks.map(\.id)
+                .filter { (exitsBefore[$0] ?? .max) < profile.maxLockThreshold }
+                .shuffled(using: &rng)
+                .sorted { (exitsBefore[$0] ?? 0) < (exitsBefore[$1] ?? 0) }
             var placed = 0
-            for candidate in candidates where placed < profile.maxAxisLocked {
-                var trial = blocks
-                trial[candidate.index].axisLock = candidate.lock
-                let trialLevel = rebuilt(level, blocks: trial, crates: level.crates, solution: solution)
-                if replays(trialLevel, solution) {
-                    blocks = trial
+            var tries = 0
+            for id in candidates where placed < profile.maxCountdownLocks && tries < profile.maxCountdownLocks * 3 {
+                guard let index = current.initialBlocks.firstIndex(where: { $0.id == id }) else { continue }
+                let low = max(2, (exitsBefore[id] ?? 0) + 1)
+                let high = min(profile.maxLockThreshold, total - 1)
+                guard low <= high else { continue }
+                tries += 1
+                var blocks = current.initialBlocks
+                blocks[index].lockCount = Int.random(in: low ... high, using: &rng)
+                if let (trial, result) = trySolve(blocks) {
+                    current = trial
+                    solve = result
                     placed += 1
                 }
             }
         }
 
-        if profile.maxCountdownLocks > 0 && profile.maxLockThreshold >= 2 {
-            var exitsBeforeFirstMove: [Int: Int] = [:]
-            var exits = 0
-            for move in solution {
-                if exitsBeforeFirstMove[move.blockID] == nil {
-                    exitsBeforeFirstMove[move.blockID] = exits
-                }
-                if move.exitedVia != nil { exits += 1 }
-            }
-            let eligible = blocks.indices
-                .filter { (exitsBeforeFirstMove[blocks[$0].id] ?? 0) >= 2 && blocks[$0].axisLock == .none }
-                .sorted { (exitsBeforeFirstMove[blocks[$0].id] ?? 0) > (exitsBeforeFirstMove[blocks[$1].id] ?? 0) }
-            var placed = 0
-            for index in eligible where placed < profile.maxCountdownLocks {
-                let maxAllowed = min(profile.maxLockThreshold, exitsBeforeFirstMove[blocks[index].id] ?? 0)
-                guard maxAllowed >= 2 else { continue }
-                blocks[index].lockCount = Int.random(in: 2 ... maxAllowed, using: &rng)
-                placed += 1
-            }
-        }
-
-        return rebuilt(level, blocks: blocks, crates: level.crates, solution: solution)
+        return (rebuilt(current, blocks: current.initialBlocks, crates: current.crates, solution: solve.moves), solve)
     }
 
     // MARK: - Fallback

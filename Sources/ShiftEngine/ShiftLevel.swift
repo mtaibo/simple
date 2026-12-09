@@ -275,6 +275,8 @@ public struct ShiftLevel: Codable, Equatable, Sendable {
     public let solutionHint: [ShiftMove]
     /// A difficulty spike level (every fifth campaign level).
     public let isHard: Bool
+    /// Time a good player needs, estimated from the solution: the bar for three stars.
+    public let targetSeconds: Int
 
     public init(
         id: String,
@@ -288,7 +290,8 @@ public struct ShiftLevel: Codable, Equatable, Sendable {
         initialBlocks: [Block],
         parMoves: Int,
         solutionHint: [ShiftMove] = [],
-        isHard: Bool = false
+        isHard: Bool = false,
+        targetSeconds: Int = 0
     ) {
         self.id = id
         self.columns = columns
@@ -302,6 +305,19 @@ public struct ShiftLevel: Codable, Equatable, Sendable {
         self.parMoves = max(1, parMoves)
         self.solutionHint = solutionHint
         self.isHard = isHard
+        self.targetSeconds = targetSeconds > 0 ? targetSeconds : 5 + 3 * self.parMoves
+    }
+
+    /// Stars for finishing in `seconds`: three within the target, two within 1.6× of it, else one.
+    public func stars(forSeconds seconds: Int) -> Int {
+        if seconds <= targetSeconds { return 3 }
+        if Double(seconds) <= Double(targetSeconds) * 1.6 { return 2 }
+        return 1
+    }
+
+    /// Time (in seconds) at most for each star count, from three stars down to two.
+    public var starThresholds: (three: Int, two: Int) {
+        (targetSeconds, Int((Double(targetSeconds) * 1.6).rounded(.down)))
     }
 
     /// Every block in the level, visible or hidden in a crate.
