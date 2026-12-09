@@ -68,6 +68,14 @@ struct DropPalette {
             isDark
                 ? UIColor(red: 1.00, green: 0.31, blue: 0.55, alpha: 1.0)
                 : UIColor(red: 0.93, green: 0.23, blue: 0.46, alpha: 1.0)
+        case .teal:
+            isDark
+                ? UIColor(red: 0.20, green: 0.78, blue: 0.86, alpha: 1.0)
+                : UIColor(red: 0.08, green: 0.66, blue: 0.76, alpha: 1.0)
+        case .lime:
+            isDark
+                ? UIColor(red: 0.72, green: 0.88, blue: 0.20, alpha: 1.0)
+                : UIColor(red: 0.58, green: 0.78, blue: 0.10, alpha: 1.0)
         case .hazard:
             UIColor(red: 0.11, green: 0.11, blue: 0.13, alpha: 1.0)
         }
@@ -81,6 +89,8 @@ struct DropPalette {
         case .amber: Color(red: 0.98, green: 0.62, blue: 0.08)
         case .indigo: Color(red: 0.40, green: 0.39, blue: 0.92)
         case .rose: Color(red: 0.95, green: 0.26, blue: 0.50)
+        case .teal: Color(red: 0.10, green: 0.70, blue: 0.80)
+        case .lime: Color(red: 0.62, green: 0.82, blue: 0.14)
         case .hazard: Color(white: 0.14)
         }
     }

@@ -6,10 +6,9 @@ struct HomeView: View {
 
     @State private var showingStats = false
     @State private var showingSettings = false
-    #if DEBUG
-    /// `-openShiftLevel <n>` opens that Shift level at launch, for screenshots.
+    /// `-openShiftLevel <n>` / `-openDropLevel <n>` open that level at launch, for screenshots and
+    /// device measurements (only when the argument is passed).
     @State private var debugSession: GameDestination?
-    #endif
 
     var body: some View {
         NavigationStack {
@@ -50,18 +49,19 @@ struct HomeView: View {
             .navigationDestination(for: GameID.self) { gameID in
                 GameHubView(game: GameRegistry.descriptor(for: gameID))
             }
-            #if DEBUG
             .fullScreenCover(item: $debugSession) { destination in
                 GameRouterView(destination: destination)
             }
             .task {
-                let level = UserDefaults.standard.integer(forKey: "openShiftLevel")
+                let shiftLevel = UserDefaults.standard.integer(forKey: "openShiftLevel")
+                let dropLevel = UserDefaults.standard.integer(forKey: "openDropLevel")
                 try? await Task.sleep(for: .milliseconds(400))
-                if level > 0, debugSession == nil {
-                    debugSession = GameDestination(gameID: .shift, mode: .level(level))
+                if shiftLevel > 0, debugSession == nil {
+                    debugSession = GameDestination(gameID: .shift, mode: .level(shiftLevel))
+                } else if dropLevel > 0, debugSession == nil {
+                    debugSession = GameDestination(gameID: .drop, mode: .level(dropLevel))
                 }
             }
-            #endif
             .sheet(isPresented: $showingStats) {
                 StatsSheet()
             }

@@ -105,11 +105,17 @@ final class DropSceneController: NSObject, @unchecked Sendable {
         let node: SCNNode
         let body: SCNPhysicsBody
         let fitRadius: Float
+        /// Smallest cross-section: long pieces may try to go in end-first once this fits.
+        let narrowFitRadius: Float
         let mouthMaxY: Float
         var approxX: Float
         var approxZ: Float
         var fallState: PropFallState = .ground
         var overHoleTime: Float = 0
+        /// After a failed tilted attempt, wait before trying again.
+        var retryCooldown: Float = 0
+        /// Static while far from the hole and still (see the active zone in `stepAfterPhysics`).
+        var isFrozen = false
         var isSwallowed = false
 
         init(data: DropProp, node: SCNNode, body: SCNPhysicsBody) {
@@ -117,6 +123,7 @@ final class DropSceneController: NSObject, @unchecked Sendable {
             self.node = node
             self.body = body
             self.fitRadius = Float(data.physicalFitRadius)
+            self.narrowFitRadius = Float(data.narrowFitRadius)
             self.mouthMaxY = max(Float(data.height), Float(data.radius) * 1.30) + 0.35
             self.approxX = Float(data.x)
             self.approxZ = Float(data.z)
@@ -124,6 +131,19 @@ final class DropSceneController: NSObject, @unchecked Sendable {
     }
 
     private var propEntities: [PropEntity] = []
+    /// Active zone around the hole (beyond the hole's radius), with hysteresis.
+    private static let wakeDistance: Float = 3.6
+    private static let freezeDistance: Float = 4.6
+
+    /// Launch arguments for measuring on the device (any build): `-dropAutopilot YES` steers by
+    /// itself, `-dropPerfLog YES` prints frame rate, hitches, awake bodies and thermal state every 5 s.
+    private static let autopilot = UserDefaults.standard.bool(forKey: "dropAutopilot")
+    private static let perfLog = UserDefaults.standard.bool(forKey: "dropPerfLog")
+    private var autopilotTime: Float = 0
+    private var perfFrames = 0
+    private var perfElapsed: Double = 0
+    private var perfWorstDT: Double = 0
+    private var perfHitches = 0
 
     @MainActor
     init(level: DropLevel, isDark: Bool) {
@@ -255,22 +275,47 @@ final class DropSceneController: NSObject, @unchecked Sendable {
             return
         }
 
-        let input = inputLock.withLock { $0 }
-        // Calm, deliberate speed like Hole it! so steering feels weighty and controlled.
-        let maxSpeed: Float = 2.65 + Float(sizeIndex) * 0.22
+        if Self.perfLog { recordPerf(dt: Double(dt)) }
+
+        var input = inputLock.withLock { $0 }
+        if Self.autopilot {
+            // `-dropAutopilot`: steer along a widening spiral, to watch the physics without touching.
+            autopilotTime += dt
+            let t = autopilotTime
+            let reach = Float(min(level.arenaWidth, level.arenaDepth) * 0.45)
+            let r = min(reach, 1.0 + t * 0.35)
+            let tx = cos(t * 0.55) * r, tz = sin(t * 0.55) * r
+            let ddx = tx - holeX, ddz = tz - holeZ
+            let len = max(0.001, hypot(ddx, ddz))
+            input = InputSnapshot(dirX: ddx / len * min(1, len), dirZ: ddz / len * min(1, len), isDragging: true)
+        }
+        // Calm, deliberate speed so steering feels weighty and controlled.
+        let maxSpeed: Float = 2.0 + Float(sizeIndex) * 0.17
         let targetVX = input.dirX * maxSpeed
         let targetVZ = input.dirZ * maxSpeed
         let accel = 1.0 - exp(-15.0 * dt)
         velX += (targetVX - velX) * accel
         velZ += (targetVZ - velZ) * accel
 
-        holeX += velX * dt
-        holeZ += velZ * dt
-
-        let halfW = Float(level.arenaWidth * 0.5) - holeRadius - 0.25
-        let halfD = Float(level.arenaDepth * 0.5) - holeRadius - 0.25
-        holeX = min(max(holeX, -halfW), halfW)
-        holeZ = min(max(holeZ, -halfD), halfD)
+        // Stay inside the arena's outline; against a wall, slide along it. The hole's edge may pass
+        // under the walls, so pieces pushed against a wall stay reachable.
+        let margin = Double(holeRadius * 0.55)
+        let layout = level.layout
+        let nx = holeX + velX * dt
+        let nz = holeZ + velZ * dt
+        if layout.contains(x: Double(nx), z: Double(nz), margin: margin) {
+            holeX = nx
+            holeZ = nz
+        } else if layout.contains(x: Double(nx), z: Double(holeZ), margin: margin) {
+            holeX = nx
+            velZ = 0
+        } else if layout.contains(x: Double(holeX), z: Double(nz), margin: margin) {
+            holeZ = nz
+            velX = 0
+        } else {
+            velX = 0
+            velZ = 0
+        }
 
         // Smooth spring scale on size level-ups
         let rFollow = 1.0 - exp(-10.0 * dt)
@@ -296,6 +341,24 @@ final class DropSceneController: NSObject, @unchecked Sendable {
         }
     }
 
+    private func recordPerf(dt: Double) {
+        perfFrames += 1
+        perfElapsed += dt
+        perfWorstDT = max(perfWorstDT, dt)
+        if dt > 1.0 / 80.0 { perfHitches += 1 }
+        guard perfElapsed >= 5 else { return }
+        let awake = propEntities.filter { !$0.isFrozen && !$0.body.isResting }.count
+        let frozen = propEntities.filter(\.isFrozen).count
+        let thermal = ["nominal", "fair", "serious", "critical"][ProcessInfo.processInfo.thermalState.rawValue]
+        print(String(format: "DROPPERF fps=%.0f worst=%.1fms hitches=%d props=%d awake=%d frozen=%d thermal=%@",
+                     Double(perfFrames) / perfElapsed, perfWorstDT * 1000, perfHitches,
+                     propEntities.count, awake, frozen, thermal))
+        perfFrames = 0
+        perfElapsed = 0
+        perfWorstDT = 0
+        perfHitches = 0
+    }
+
     private func stepAfterPhysics() {
         guard simLock.try() else { return }
         defer { simLock.unlock() }
@@ -317,13 +380,27 @@ final class DropSceneController: NSObject, @unchecked Sendable {
         var comboCount = swallowedTotal
 
         for entity in propEntities where !entity.isSwallowed {
-            // Fast broadphase skip for sleeping ground props far from the hole (keeps 280+ rigid bodies at 120 fps!).
-            if entity.fallState == .ground && entity.body.isResting {
-                if abs(entity.approxX - holeX) > awakeCheckMargin
-                    || abs(entity.approxZ - holeZ) > awakeCheckMargin
-                {
-                    continue
+            // Active zone: only pieces near the hole are simulated. Still pieces farther away become
+            // static bodies (no simulation cost; flat cylinders never fall asleep on their own in
+            // Bullet and kept ~200 bodies jittering every frame), and wake up as the hole comes near.
+            if entity.fallState == .ground {
+                let far = max(abs(entity.approxX - holeX), abs(entity.approxZ - holeZ))
+                if entity.isFrozen {
+                    if far < holeRadius + Self.wakeDistance {
+                        entity.isFrozen = false
+                        entity.body.type = .dynamic
+                    } else {
+                        continue
+                    }
+                } else if far > holeRadius + Self.freezeDistance {
+                    let v = entity.body.velocity
+                    if v.x * v.x + v.y * v.y + v.z * v.z < 0.0025 {
+                        entity.isFrozen = true
+                        entity.body.type = .static
+                        continue
+                    }
                 }
+                if entity.body.isResting && far > awakeCheckMargin { continue }
             }
 
             let pos = entity.node.presentation.position
@@ -369,26 +446,25 @@ final class DropSceneController: NSObject, @unchecked Sendable {
 
             switch entity.fallState {
             case .ground:
-                // Only props whose 3D footprint physically fits inside the current hole lose floor support.
-                // Oversized boxes/cylinders/capsules keep solid floor collision and never jam or get dragged.
-                guard entity.fitRadius <= maxFitRadius else { continue }
+                if entity.retryCooldown > 0 {
+                    entity.retryCooldown -= dt
+                    continue
+                }
+                // A piece starts to fall once its center is over the hole and it can fit, lying flat or
+                // (for long pieces) end-first. From then on it rests only on the rim, so gravity tips
+                // it over the edge: a real, progressive fall instead of a snap.
+                guard entity.narrowFitRadius <= maxFitRadius else { continue }
                 guard pos.y <= entity.mouthMaxY else { continue }
 
-                let captureR: Float = entity.data.isHazard
-                    ? holeRadius * 0.72
-                    : max(holeRadius - entity.fitRadius * 0.25, holeRadius * 0.62)
-                let captureSq = captureR * captureR
-
-                if distSq < captureSq {
+                let captureR: Float = entity.data.isHazard ? holeRadius * 0.72 : holeRadius * 0.97
+                if distSq < captureR * captureR {
                     setPropFalling(entity)
-                    let m = Float(entity.data.mass)
-                    let downImpulse: Float = entity.data.isHazard ? -0.45 * m : -1.45 * m
-                    entity.body.applyForce(SCNVector3(0, downImpulse, 0), asImpulse: true)
-                } else if !entity.data.isHazard && distSq < rimNudgeSq && distSq > 0.0004 {
-                    // Gentle rim tip nudge for fitting pieces hanging over the edge of the hole.
+                } else if !entity.data.isHazard && entity.fitRadius <= maxFitRadius
+                    && distSq < rimNudgeSq && distSq > 0.0004
+                {
+                    // Gentle pull for fitting pieces hanging over the edge of the hole.
                     let dist = sqrt(distSq)
-                    let m = Float(entity.data.mass)
-                    let nudge = 2.4 * m
+                    let nudge = 1.6 * Float(entity.data.mass)
                     entity.body.applyForce(
                         SCNVector3((dx / dist) * nudge, 0, (dz / dist) * nudge),
                         asImpulse: false
@@ -397,37 +473,33 @@ final class DropSceneController: NSObject, @unchecked Sendable {
 
             case .falling:
                 entity.overHoleTime += dt
-                let commitY: Float = entity.data.isHazard ? -0.12 : 0.02
+                let fitsFlat = entity.fitRadius <= maxFitRadius
 
-                if pos.y < commitY {
+                if pos.y < -0.32 {
+                    // Below the rim: it is in. Drop collisions so it never wedges in the pit.
                     setPropSwallowing(entity)
                 } else if distSq >= exitSq {
-                    // Hole moved away before the prop sank below floor level — restore solid floor cleanly.
+                    // Center no longer over the hole (the hole moved away): back on the floor.
                     restorePropGround(entity, currentY: pos.y)
                 } else if pos.y > entity.mouthMaxY && entity.overHoleTime > 0.15 {
                     restorePropGround(entity, currentY: pos.y)
-                } else if !entity.data.isHazard && entity.overHoleTime > 0.25 {
-                    // Anti-arch guarantee: if multiple falling cubes briefly touch at the mouth, release collisions
-                    // so they slip cleanly straight down the pit and never wedge.
-                    setPropSwallowing(entity)
-                } else if entity.data.isHazard && entity.overHoleTime > 0.35 {
-                    if distSq < (holeRadius * 0.65) * (holeRadius * 0.65) {
+                } else if entity.overHoleTime > 1.1 {
+                    if fitsFlat {
+                        // Anti-arch: a fitting piece bridged by others still goes in.
                         setPropSwallowing(entity)
                     } else {
+                        // A tilted attempt that didn't work: leave it on the floor and retry later.
                         restorePropGround(entity, currentY: pos.y)
+                        entity.retryCooldown = 1.0
                     }
-                } else if !entity.data.isHazard {
-                    let m = Float(entity.data.mass)
-                    if distSq > 0.0004 {
-                        let dist = sqrt(distSq)
-                        let pullScale = 3.8 * m
-                        entity.body.applyForce(
-                            SCNVector3((dx / dist) * pullScale, -8.0 * m, (dz / dist) * pullScale),
-                            asImpulse: false
-                        )
-                    } else {
-                        entity.body.applyForce(SCNVector3(0, -8.0 * m, 0), asImpulse: false)
-                    }
+                } else if distSq > 0.0004 {
+                    // Light centering so a piece resting on the rim keeps tipping inwards.
+                    let dist = sqrt(distSq)
+                    let pull = (fitsFlat ? 1.4 : 0.8) * Float(entity.data.mass)
+                    entity.body.applyForce(
+                        SCNVector3((dx / dist) * pull, 0, (dz / dist) * pull),
+                        asImpulse: false
+                    )
                 }
 
             case .swallowing:
@@ -629,47 +701,41 @@ final class DropSceneController: NSObject, @unchecked Sendable {
         scene.rootNode.addChildNode(holeRig)
     }
 
-    /// Builds a 16-segment vertical frictionless pit liner strictly BELOW the floor plane (`y <= -0.05`)
-    /// with inner opening wider than `radius` (`radius * 1.05`, apothem ≈ `radius * 1.03`).
-    /// Because it never rises above floor level and never narrows downward, fitting pieces drop cleanly
-    /// without ever wedging or riding along with the moving hole.
+    /// Physical rim of the hole, for falling pieces only (ground pieces stand on the full floor):
+    /// - a lip at floor level (`-0.32 … 0`) whose inner face is the hole's edge, so a piece over the
+    ///   hole rests on the rim and tips in under gravity;
+    /// - below it, a frictionless liner slightly wider (`1.05 × radius`), so nothing wedges in the pit.
     private func rebuildHoleCollarPhysics(radius: Float) {
-        let segments = 16
-        let innerRadius = radius * 1.05
-        let wallThick: Float = 0.24
-        let wallHeight: Float = 1.40
-        let segWidth = CGFloat(2.0 * Float.pi * (innerRadius + wallThick * 0.5) / Float(segments)) * 1.12
-        let segGeo = SCNBox(
-            width: segWidth,
-            height: CGFloat(wallHeight),
-            length: CGFloat(wallThick),
-            chamferRadius: 0
-        )
-        let segShape = SCNPhysicsShape(geometry: segGeo)
-
         var shapes: [SCNPhysicsShape] = []
         var transforms: [NSValue] = []
-        shapes.reserveCapacity(segments)
-        transforms.reserveCapacity(segments)
 
-        let wallCenterR = innerRadius + wallThick * 0.5
-        let wallCenterY: Float = -0.05 - wallHeight * 0.5
-        for i in 0 ..< segments {
-            let angle = Float(i) / Float(segments) * Float.pi * 2.0
-            let yaw = -(angle - Float.pi * 0.5)
-
-            var m = SCNMatrix4Identity
-            m = SCNMatrix4Translate(m, cos(angle) * wallCenterR, wallCenterY, sin(angle) * wallCenterR)
-            m = SCNMatrix4Rotate(m, yaw, 0, 1, 0)
-            shapes.append(segShape)
-            transforms.append(NSValue(scnMatrix4: m))
+        func ring(segments: Int, innerRadius: Float, thickness: Float, height: Float, centerY: Float) {
+            let segWidth = CGFloat(2.0 * Float.pi * (innerRadius + thickness * 0.5) / Float(segments)) * 1.12
+            let shape = SCNPhysicsShape(geometry: SCNBox(
+                width: segWidth, height: CGFloat(height), length: CGFloat(thickness), chamferRadius: 0
+            ))
+            let centerR = innerRadius + thickness * 0.5
+            for i in 0 ..< segments {
+                let angle = Float(i) / Float(segments) * Float.pi * 2.0
+                var m = SCNMatrix4Identity
+                m = SCNMatrix4Translate(m, cos(angle) * centerR, centerY, sin(angle) * centerR)
+                m = SCNMatrix4Rotate(m, -(angle - Float.pi * 0.5), 0, 1, 0)
+                shapes.append(shape)
+                transforms.append(NSValue(scnMatrix4: m))
+            }
         }
+
+        let lipHeight: Float = 0.32
+        ring(segments: 24, innerRadius: radius, thickness: radius + 0.6, height: lipHeight, centerY: -lipHeight * 0.5)
+        let linerHeight: Float = 1.3
+        ring(segments: 16, innerRadius: radius * 1.05, thickness: 0.24, height: linerHeight,
+             centerY: -lipHeight - linerHeight * 0.5)
 
         let compound = SCNPhysicsShape(shapes: shapes, transforms: transforms)
         let body = SCNPhysicsBody(type: .kinematic, shape: compound)
         body.categoryBitMask = PhysicsCategory.holeCollar
         body.collisionBitMask = PhysicsCategory.propFalling
-        body.friction = 0.0
+        body.friction = 0.25
         body.restitution = 0.02
         holeCollarNode.physicsBody = body
         holeCollarNode.position = SCNVector3(holeX, 0, holeZ)
@@ -752,19 +818,61 @@ final class DropSceneController: NSObject, @unchecked Sendable {
         let w = Float(level.arenaWidth)
         let d = Float(level.arenaDepth)
         let wallThick: Float = 0.70
-        let wallHeight: Float = 0.85
+        let wallHeight: Float = 0.6
 
         let borderMat = SCNMaterial()
         borderMat.lightingModel = .lambert
         borderMat.diffuse.contents = palette.borderWall
 
-        let perimeterSpecs: [(Float, Float, Float, Float)] = [
-            (0, -(d + wallThick) * 0.5, w + wallThick * 2, wallThick),
-            (0, (d + wallThick) * 0.5, w + wallThick * 2, wallThick),
-            (-(w + wallThick) * 0.5, 0, wallThick, d),
-            ((w + wallThick) * 0.5, 0, wallThick, d),
-        ]
-        for (px, pz, bw, bd) in perimeterSpecs {
+        // Walls along every edge between an open sector and a closed one (or the outside).
+        let layout = level.layout
+        let cell = Float(layout.cellSize)
+        var wallSpecs: [(Float, Float, Float, Float)] = []
+        // Grid vertices touched by a wall get a square post, so segments meet cleanly at every corner.
+        var posts: Set<Int> = []
+        func post(_ c: Int, _ r: Int) { posts.insert(r * (layout.columns + 1) + c) }
+        for r in 0 ..< layout.rows {
+            for c in 0 ..< layout.columns where layout.isOpen(column: c, row: r) {
+                let center = layout.center(column: c, row: r)
+                let cx = Float(center.x), cz = Float(center.z)
+                if !layout.isOpen(column: c, row: r - 1) {
+                    wallSpecs.append((cx, cz - (cell + wallThick) * 0.5, cell, wallThick))
+                    post(c, r); post(c + 1, r)
+                }
+                if !layout.isOpen(column: c, row: r + 1) {
+                    wallSpecs.append((cx, cz + (cell + wallThick) * 0.5, cell, wallThick))
+                    post(c, r + 1); post(c + 1, r + 1)
+                }
+                if !layout.isOpen(column: c - 1, row: r) {
+                    wallSpecs.append((cx - (cell + wallThick) * 0.5, cz, wallThick, cell))
+                    post(c, r); post(c, r + 1)
+                }
+                if !layout.isOpen(column: c + 1, row: r) {
+                    wallSpecs.append((cx + (cell + wallThick) * 0.5, cz, wallThick, cell))
+                    post(c + 1, r); post(c + 1, r + 1)
+                }
+            }
+        }
+        for key in posts {
+            let c = key % (layout.columns + 1), r = key / (layout.columns + 1)
+            let vx = Float(c) * cell - w * 0.5, vz = Float(r) * cell - d * 0.5
+            // The post sits in the corner outside the open floor, matching the walls' offset.
+            let openNE = layout.isOpen(column: c, row: r), openNW = layout.isOpen(column: c - 1, row: r)
+            let openSE = layout.isOpen(column: c, row: r - 1), openSW = layout.isOpen(column: c - 1, row: r - 1)
+            let openCount = [openNE, openNW, openSE, openSW].filter { $0 }.count
+            if openCount == 1 {
+                // Convex corner: the post goes diagonally outside the single open cell.
+                let sx: Float = (openNE || openSE) ? -1 : 1
+                let sz: Float = (openNE || openNW) ? -1 : 1
+                wallSpecs.append((vx + sx * wallThick * 0.5, vz + sz * wallThick * 0.5, wallThick, wallThick))
+            } else if openCount == 3 {
+                // Concave corner: the post fills the closed quadrant's corner.
+                let sx: Float = (!openNE || !openSE) ? 1 : -1
+                let sz: Float = (!openNE || !openNW) ? 1 : -1
+                wallSpecs.append((vx + sx * wallThick * 0.5, vz + sz * wallThick * 0.5, wallThick, wallThick))
+            }
+        }
+        for (px, pz, bw, bd) in wallSpecs {
             let box = SCNBox(width: CGFloat(bw), height: CGFloat(wallHeight), length: CGFloat(bd), chamferRadius: 0.10)
             box.materials = [borderMat]
             let n = SCNNode(geometry: box)
@@ -777,16 +885,32 @@ final class DropSceneController: NSObject, @unchecked Sendable {
             arenaRoot.addChildNode(n)
         }
 
+        // Background-colored covers over everything outside the open sectors (the floor mesh around
+        // the hole is endless).
         let skirtMat = SCNMaterial()
         skirtMat.lightingModel = .constant
         skirtMat.diffuse.contents = palette.background
         let skirtSpan: Float = 60.0
-        let skirtSpecs: [(Float, Float, Float, Float)] = [
+        var skirtSpecs: [(Float, Float, Float, Float)] = [
             (0, -(d * 0.5 + wallThick + skirtSpan * 0.5), w + skirtSpan * 2, skirtSpan),
             (0, (d * 0.5 + wallThick + skirtSpan * 0.5), w + skirtSpan * 2, skirtSpan),
             (-(w * 0.5 + wallThick + skirtSpan * 0.5), 0, skirtSpan, d + wallThick * 2),
             ((w * 0.5 + wallThick + skirtSpan * 0.5), 0, skirtSpan, d + wallThick * 2),
         ]
+        for r in 0 ..< layout.rows {
+            for c in 0 ..< layout.columns where !layout.isOpen(column: c, row: r) {
+                // Reach under the walls only on sides that aren't playable floor.
+                let center = layout.center(column: c, row: r)
+                let left: Float = layout.isOpen(column: c - 1, row: r) ? 0 : wallThick
+                let right: Float = layout.isOpen(column: c + 1, row: r) ? 0 : wallThick
+                let back: Float = layout.isOpen(column: c, row: r - 1) ? 0 : wallThick
+                let front: Float = layout.isOpen(column: c, row: r + 1) ? 0 : wallThick
+                skirtSpecs.append((
+                    Float(center.x) + (right - left) * 0.5, Float(center.z) + (front - back) * 0.5,
+                    cell + left + right, cell + back + front
+                ))
+            }
+        }
         for (sx, sz, sw, sd) in skirtSpecs {
             let plane = SCNBox(width: CGFloat(sw), height: 0.14, length: CGFloat(sd), chamferRadius: 0)
             plane.materials = [skirtMat]
@@ -838,6 +962,12 @@ final class DropSceneController: NSObject, @unchecked Sendable {
             body.restitution = 0.10
             body.damping = 0.16
             body.angularDamping = 0.22
+            if prop.kind.isRound {
+                // Round pieces slow down and stop instead of rolling across the whole map.
+                body.rollingFriction = prop.kind == .sphere ? 0.08 : 0.05
+                body.angularDamping = 0.6
+                body.damping = 0.3
+            }
             body.allowsResting = true
             body.categoryBitMask = PhysicsCategory.propGround
             body.collisionBitMask = PhysicsCategory.floor
@@ -890,6 +1020,18 @@ final class DropSceneController: NSObject, @unchecked Sendable {
             cone.radialSegmentCount = 4
             geometry = cone
             physicsShape = SCNPhysicsShape(geometry: cone)
+        case .ring:
+            let pipe = min(h * 0.5, r * 0.26)
+            let torus = SCNTorus(ringRadius: r * 0.97 - pipe, pipeRadius: pipe)
+            torus.ringSegmentCount = 24
+            torus.pipeSegmentCount = 10
+            geometry = torus
+            // A flat puck is enough to collide with: same footprint and height, far cheaper.
+            physicsShape = SCNPhysicsShape(geometry: SCNCylinder(radius: r * 0.97, height: pipe * 2))
+        case .bar:
+            let box = SCNBox(width: r * 2.0, height: h, length: r * 0.62, chamferRadius: min(h, r * 0.62) * 0.3)
+            geometry = box
+            physicsShape = SCNPhysicsShape(geometry: SCNBox(width: r * 2.0, height: h, length: r * 0.62, chamferRadius: 0))
         }
 
         geometry.materials = [mat]

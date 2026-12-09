@@ -150,7 +150,7 @@ struct DropView: View {
                 let done = remaining <= 0
                 HStack(spacing: 6) {
                     TargetShapeIcon(kind: target.kind, color: DropPalette.swiftUIColor(target.color))
-                        .frame(width: 18, height: 18)
+                        .frame(width: 22, height: 22)
 
                     if done {
                         Image(systemName: "checkmark")
@@ -413,41 +413,119 @@ private final class DropPopupRelay {
     }
 }
 
+/// Goal icon with volume, so each shape reads at a glance: isometric cube, standing cylinder with
+/// its lid, tilted capsule, shaded ball. Drawn in the shape's own color, as on the map.
 private struct TargetShapeIcon: View {
     let kind: DropPropKind
     let color: Color
 
     var body: some View {
-        switch kind {
-        case .cube:
-            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                .fill(color.gradient)
-        case .cylinder, .disc:
-            Capsule()
-                .fill(color.gradient)
-                .frame(width: 14, height: 18)
-        case .sphere:
-            Circle()
-                .fill(color.gradient)
-        case .capsule:
-            Capsule()
-                .fill(color.gradient)
-                .frame(width: 11, height: 18)
-        case .pyramid:
-            TriangleShape()
-                .fill(color.gradient)
-        }
-    }
-}
+        Canvas { context, size in
+            let w = size.width
+            let h = size.height
+            let light = Color.white.opacity(0.38)
+            let shade = Color.black.opacity(0.22)
 
-private struct TriangleShape: Shape {
-    func path(in rect: CGRect) -> Path {
-        var p = Path()
-        p.move(to: CGPoint(x: rect.midX, y: rect.minY + 1))
-        p.addLine(to: CGPoint(x: rect.maxX - 1, y: rect.maxY - 1))
-        p.addLine(to: CGPoint(x: rect.minX + 1, y: rect.maxY - 1))
-        p.closeSubpath()
-        return p
+            func fill(_ path: Path, _ overlay: Color? = nil) {
+                context.fill(path, with: .color(color))
+                if let overlay { context.fill(path, with: .color(overlay)) }
+            }
+
+            switch kind {
+            case .cube:
+                let top = Path { p in
+                    p.move(to: CGPoint(x: w * 0.5, y: h * 0.04))
+                    p.addLine(to: CGPoint(x: w * 0.94, y: h * 0.27))
+                    p.addLine(to: CGPoint(x: w * 0.5, y: h * 0.5))
+                    p.addLine(to: CGPoint(x: w * 0.06, y: h * 0.27))
+                    p.closeSubpath()
+                }
+                let left = Path { p in
+                    p.move(to: CGPoint(x: w * 0.06, y: h * 0.27))
+                    p.addLine(to: CGPoint(x: w * 0.5, y: h * 0.5))
+                    p.addLine(to: CGPoint(x: w * 0.5, y: h * 0.96))
+                    p.addLine(to: CGPoint(x: w * 0.06, y: h * 0.73))
+                    p.closeSubpath()
+                }
+                let right = Path { p in
+                    p.move(to: CGPoint(x: w * 0.94, y: h * 0.27))
+                    p.addLine(to: CGPoint(x: w * 0.94, y: h * 0.73))
+                    p.addLine(to: CGPoint(x: w * 0.5, y: h * 0.96))
+                    p.addLine(to: CGPoint(x: w * 0.5, y: h * 0.5))
+                    p.closeSubpath()
+                }
+                fill(left)
+                fill(right, shade)
+                fill(top, light)
+
+            case .cylinder:
+                let rx = w * 0.36, ry = h * 0.13
+                let body = Path(CGRect(x: w * 0.5 - rx, y: h * 0.17, width: rx * 2, height: h * 0.66))
+                let bottom = Path(ellipseIn: CGRect(x: w * 0.5 - rx, y: h * 0.83 - ry, width: rx * 2, height: ry * 2))
+                let top = Path(ellipseIn: CGRect(x: w * 0.5 - rx, y: h * 0.17 - ry, width: rx * 2, height: ry * 2))
+                fill(bottom)
+                fill(body)
+                context.fill(
+                    Path(CGRect(x: w * 0.5 + rx * 0.35, y: h * 0.17, width: rx * 0.65, height: h * 0.66)),
+                    with: .color(shade)
+                )
+                fill(top, light)
+
+            case .capsule, .bar:
+                var pill = context
+                pill.translateBy(x: w * 0.5, y: h * 0.5)
+                pill.rotate(by: .degrees(-35))
+                let length = w * 1.0, thick = kind == .capsule ? w * 0.42 : w * 0.34
+                let rect = CGRect(x: -length / 2, y: -thick / 2, width: length, height: thick)
+                let shape = kind == .capsule
+                    ? Path(roundedRect: rect, cornerRadius: thick / 2)
+                    : Path(roundedRect: rect, cornerRadius: thick * 0.2)
+                pill.fill(shape, with: .color(color))
+                pill.fill(Path(CGRect(x: rect.minX, y: 0, width: length, height: thick / 2)).intersection(shape), with: .color(shade))
+                pill.fill(
+                    Path(roundedRect: CGRect(x: rect.minX + thick * 0.4, y: rect.minY + thick * 0.14, width: length * 0.5, height: thick * 0.2), cornerRadius: thick * 0.1),
+                    with: .color(light)
+                )
+
+            case .sphere:
+                let circle = Path(ellipseIn: CGRect(x: w * 0.04, y: h * 0.04, width: w * 0.92, height: h * 0.92))
+                context.fill(circle, with: .radialGradient(
+                    Gradient(colors: [Color.white.opacity(0.75), color, color, Color.black.opacity(0.35)]),
+                    center: CGPoint(x: w * 0.36, y: h * 0.32), startRadius: 0, endRadius: w * 0.72
+                ))
+                context.fill(circle, with: .color(color.opacity(0.35)))
+
+            case .disc, .ring:
+                let rx = w * 0.46, ry = h * 0.2
+                let side = Path(CGRect(x: w * 0.5 - rx, y: h * 0.42, width: rx * 2, height: h * 0.16))
+                fill(Path(ellipseIn: CGRect(x: w * 0.5 - rx, y: h * 0.58 - ry, width: rx * 2, height: ry * 2)), shade)
+                fill(side, shade)
+                fill(Path(ellipseIn: CGRect(x: w * 0.5 - rx, y: h * 0.42 - ry, width: rx * 2, height: ry * 2)), light)
+                if kind == .ring {
+                    context.fill(
+                        Path(ellipseIn: CGRect(x: w * 0.5 - rx * 0.5, y: h * 0.42 - ry * 0.5, width: rx, height: ry)),
+                        with: .color(.black.opacity(0.45))
+                    )
+                }
+
+            case .pyramid:
+                let left = Path { p in
+                    p.move(to: CGPoint(x: w * 0.5, y: h * 0.04))
+                    p.addLine(to: CGPoint(x: w * 0.5, y: h * 0.96))
+                    p.addLine(to: CGPoint(x: w * 0.04, y: h * 0.8))
+                    p.closeSubpath()
+                }
+                let right = Path { p in
+                    p.move(to: CGPoint(x: w * 0.5, y: h * 0.04))
+                    p.addLine(to: CGPoint(x: w * 0.96, y: h * 0.8))
+                    p.addLine(to: CGPoint(x: w * 0.5, y: h * 0.96))
+                    p.closeSubpath()
+                }
+                fill(left, light)
+                fill(right, shade)
+            }
+        }
+        .accessibilityHidden(true)
     }
 }
 

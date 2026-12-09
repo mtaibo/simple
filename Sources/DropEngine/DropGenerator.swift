@@ -2,14 +2,20 @@ import Foundation
 import SimpleCore
 
 public enum DropGenerator {
+    private enum ArenaShape: CaseIterable {
+        case full, octagon, lShape, tShape, uShape
+    }
+
     private struct Profile {
-        let arenaWidth: Double
-        let arenaDepth: Double
-        let sectorCols: Int
-        let sectorRows: Int
+        let columns: Int
+        let rows: Int
+        let shapes: [ArenaShape]
         let timeLimitSeconds: Int
         let hazardCount: Int
     }
+
+    /// Sector side: small enough that formations nearly touch, so the map reads as full.
+    private static let cellSize = 4.8
 
     private struct TierSpec {
         let tier: Int
@@ -40,38 +46,19 @@ public enum DropGenerator {
 
     public static func daily(day: DayKey) -> DropLevel {
         let seed = DailySeed.seed(for: .drop, day: day)
-        let profile = Profile(
-            arenaWidth: 22.0,
-            arenaDepth: 22.0,
-            sectorCols: 4,
-            sectorRows: 4,
-            timeLimitSeconds: 120,
-            hazardCount: 3
-        )
+        let profile = Profile(columns: 4, rows: 4, shapes: [.octagon, .lShape, .tShape, .uShape],
+                              timeLimitSeconds: 120, hazardCount: 3)
         return generate(id: "drop-daily-\(day.isoString)", seed: seed, profile: profile)
     }
 
     public static func freePlay(difficulty: FreePlayDifficulty, seed: UInt64) -> DropLevel {
-        let profile: Profile
-        switch difficulty {
+        let profile: Profile = switch difficulty {
         case .easy:
-            profile = Profile(
-                arenaWidth: 19.0, arenaDepth: 19.0,
-                sectorCols: 3, sectorRows: 3,
-                timeLimitSeconds: 130, hazardCount: 0
-            )
+            Profile(columns: 3, rows: 4, shapes: [.full, .lShape], timeLimitSeconds: 130, hazardCount: 0)
         case .medium:
-            profile = Profile(
-                arenaWidth: 22.0, arenaDepth: 22.0,
-                sectorCols: 4, sectorRows: 4,
-                timeLimitSeconds: 120, hazardCount: 3
-            )
+            Profile(columns: 4, rows: 4, shapes: [.octagon, .lShape, .tShape, .uShape], timeLimitSeconds: 120, hazardCount: 3)
         case .hard:
-            profile = Profile(
-                arenaWidth: 24.0, arenaDepth: 24.0,
-                sectorCols: 4, sectorRows: 4,
-                timeLimitSeconds: 110, hazardCount: 6
-            )
+            Profile(columns: 4, rows: 5, shapes: [.octagon, .lShape, .tShape, .uShape], timeLimitSeconds: 115, hazardCount: 6)
         }
         return generate(id: "drop-free-\(difficulty.rawValue)-\(seed)", seed: seed, profile: profile)
     }
@@ -79,36 +66,41 @@ public enum DropGenerator {
     private static func profile(forLevel level: Int) -> Profile {
         switch level {
         case 1:
-            return Profile(
-                arenaWidth: 18.5, arenaDepth: 18.5,
-                sectorCols: 3, sectorRows: 3,
-                timeLimitSeconds: 125, hazardCount: 0
-            )
+            Profile(columns: 3, rows: 3, shapes: [.full], timeLimitSeconds: 125, hazardCount: 0)
         case 2 ... 3:
-            return Profile(
-                arenaWidth: 20.5, arenaDepth: 20.5,
-                sectorCols: 4, sectorRows: 4,
-                timeLimitSeconds: 125, hazardCount: 0
-            )
+            Profile(columns: 3, rows: 4, shapes: [.full], timeLimitSeconds: 125, hazardCount: 0)
         case 4 ... 6:
-            return Profile(
-                arenaWidth: 22.0, arenaDepth: 22.0,
-                sectorCols: 4, sectorRows: 4,
-                timeLimitSeconds: 120, hazardCount: 2
-            )
+            Profile(columns: 4, rows: 4, shapes: [.full, .octagon, .lShape], timeLimitSeconds: 120, hazardCount: 2)
         case 7 ... 10:
-            return Profile(
-                arenaWidth: 23.5, arenaDepth: 23.5,
-                sectorCols: 4, sectorRows: 4,
-                timeLimitSeconds: 115, hazardCount: 4
-            )
+            Profile(columns: 4, rows: 4 + level % 2, shapes: [.octagon, .lShape, .tShape, .uShape],
+                    timeLimitSeconds: 115, hazardCount: 4)
         default:
-            return Profile(
-                arenaWidth: 25.0, arenaDepth: 25.0,
-                sectorCols: 4, sectorRows: 4,
-                timeLimitSeconds: 110, hazardCount: 6
-            )
+            Profile(columns: 4, rows: 5, shapes: [.octagon, .lShape, .tShape, .uShape],
+                    timeLimitSeconds: 115, hazardCount: 6)
         }
+    }
+
+    /// Open sectors for a shape, randomly mirrored. Every shape stays connected.
+    private static func layout(_ profile: Profile, rng: inout SeededGenerator) -> DropArenaLayout {
+        let cols = profile.columns, rows = profile.rows
+        let shape = profile.shapes.randomElement(using: &rng) ?? .full
+        let flipX = Bool.random(using: &rng), flipZ = Bool.random(using: &rng)
+        var open = [Bool](repeating: true, count: cols * rows)
+        for r in 0 ..< rows {
+            for c in 0 ..< cols {
+                let x = flipX ? cols - 1 - c : c
+                let z = flipZ ? rows - 1 - r : r
+                let closed: Bool = switch shape {
+                case .full: false
+                case .octagon: (x == 0 || x == cols - 1) && (z == 0 || z == rows - 1)
+                case .lShape: x >= cols - cols / 2 && z >= rows - rows / 2
+                case .tShape: (x == 0 || x == cols - 1) && z < rows / 2
+                case .uShape: x > 0 && x < cols - 1 && z >= rows - max(1, rows / 2 - 1)
+                }
+                open[r * cols + c] = !closed
+            }
+        }
+        return DropArenaLayout(columns: cols, rows: rows, cellSize: cellSize, open: open)
     }
 
     private enum SectorFormation: CaseIterable {
@@ -124,17 +116,31 @@ public enum DropGenerator {
 
     private static func generate(id: String, seed: UInt64, profile: Profile) -> DropLevel {
         var rng = SeededGenerator(seed: seed)
-        let halfW = profile.arenaWidth * 0.5
-        let halfD = profile.arenaDepth * 0.5
+        let arena = layout(profile, rng: &rng)
+        let arenaWidth = arena.width
+        let arenaDepth = arena.depth
 
-        let holeStartX = 0.0
-        let holeStartZ = 0.0
+        // The hole starts in the open sector nearest the middle, which keeps only the welcome ring.
+        var spawnCell = (column: 0, row: 0)
+        var bestDistance = Double.infinity
+        for r in 0 ..< arena.rows {
+            for c in 0 ..< arena.columns where arena.isOpen(column: c, row: r) {
+                let center = arena.center(column: c, row: r)
+                let d = hypot(center.x, center.z)
+                if d < bestDistance - 0.01 {
+                    bestDistance = d
+                    spawnCell = (c, r)
+                }
+            }
+        }
+        let holeStartX = arena.center(column: spawnCell.column, row: spawnCell.row).x
+        let holeStartZ = arena.center(column: spawnCell.column, row: spawnCell.row).z
 
         let palette = Array([DropPropColor.blue, .coral, .mint, .amber, .indigo, .rose].shuffled(using: &rng))
         let targetSpec1 = (kind: DropPropKind.cube, color: palette[0], tier: 1)
         let targetSpec2 = (kind: DropPropKind.cylinder, color: palette[1], tier: 2)
         let targetSpec3 = (kind: DropPropKind.capsule, color: palette[2], tier: 3)
-        let targetSpec4 = (kind: DropPropKind.cube, color: palette[3], tier: 4)
+        let targetSpec4 = (kind: DropPropKind.sphere, color: palette[3], tier: 4)
 
         var props: [DropProp] = []
         var nextID = 1
@@ -150,14 +156,22 @@ public enum DropGenerator {
             isHazard: Bool = false
         ) {
             guard let spec = tiers[tier] else { return }
-            let h = (kind == .disc) ? spec.height * 0.44 : spec.height
+            let h: Double = switch kind {
+            case .disc: spec.height * 0.44
+            case .ring, .bar: spec.height * 0.42
+            default: spec.height
+            }
             let r = isHazard ? 0.36 : spec.radius
             let m = isHazard ? 1.0 : spec.mass
             let pts = isHazard ? 0 : spec.points
 
-            // Never spawn inside the small central hole start zone or outside walls.
-            guard abs(x) <= halfW - r - 0.35, abs(z) <= halfD - r - 0.35 else { return }
+            // Never spawn inside the hole's start zone, near a wall or on top of another piece.
+            guard arena.contains(x: x, z: z, margin: r + 0.3) else { return }
             if hypot(x - holeStartX, z - holeStartZ) < (1.25 + r) { return }
+            let footprint = r * 1.05
+            for other in props where abs(other.y - y) < (other.height + h) * 0.5 {
+                if hypot(other.x - x, other.z - z) < (other.radius * 1.05 + footprint) * 0.92 { return }
+            }
 
             props.append(
                 DropProp(
@@ -179,21 +193,15 @@ public enum DropGenerator {
             nextID += 1
         }
 
-        // Pack EVERY sector of the arena systematically so there are zero empty deserts!
-        let usableW = profile.arenaWidth - 1.4
-        let usableD = profile.arenaDepth - 1.4
-        let sectorW = usableW / Double(profile.sectorCols)
-        let sectorD = usableD / Double(profile.sectorRows)
-
+        // A formation in every open sector except the spawn one.
+        let sectorW = cellSize
+        let sectorD = cellSize
         var sectors: [(cx: Double, cz: Double, dist: Double)] = []
-        for r in 0 ..< profile.sectorRows {
-            for c in 0 ..< profile.sectorCols {
-                let cx = -usableW * 0.5 + (Double(c) + 0.5) * sectorW
-                let cz = -usableD * 0.5 + (Double(r) + 0.5) * sectorD
-                let d = hypot(cx, cz)
-                // Skip exact dead-center cell on odd grids (3x3) so the hole spawns in a clean ring of pieces.
-                if d < 0.8 { continue }
-                sectors.append((cx, cz, d))
+        for r in 0 ..< arena.rows {
+            for c in 0 ..< arena.columns where arena.isOpen(column: c, row: r) {
+                if c == spawnCell.column && r == spawnCell.row { continue }
+                let center = arena.center(column: c, row: r)
+                sectors.append((center.x, center.z, hypot(center.x - holeStartX, center.z - holeStartZ)))
             }
         }
         // Sort inner sectors first (easy small food close to spawn) -> outer sectors (bigger prizes!).
@@ -232,7 +240,7 @@ public enum DropGenerator {
                 let rows = 4
                 let step = 0.52
                 let isTarget = (idx < 2)
-                let kind: DropPropKind = isTarget ? targetSpec1.kind : (idx % 2 == 0 ? .disc : .sphere)
+                let kind: DropPropKind = isTarget ? targetSpec1.kind : (idx % 2 == 0 ? .disc : .ring)
                 let color = isTarget ? targetSpec1.color : accentColor
                 let sp = tiers[1]!
                 let y = (kind == .disc ? sp.height * 0.44 : sp.height) * 0.5
@@ -257,7 +265,7 @@ public enum DropGenerator {
                 )
                 let sp1 = tiers[1]!
                 let isTarget = (idx < 3)
-                let k: DropPropKind = isTarget ? targetSpec1.kind : .capsule
+                let k: DropPropKind = isTarget ? targetSpec1.kind : .ring
                 let col = isTarget ? targetSpec1.color : accentColor
                 let count = 20
                 let maxR = min(sectorW, sectorD) * 0.43
@@ -288,7 +296,7 @@ public enum DropGenerator {
                         let px = cx + u * cosR - v * sinR
                         let pz = cz + u * sinR + v * cosR
                         addProp(
-                            kind: row == 0 ? .sphere : .disc,
+                            kind: row == 0 ? .ring : .disc,
                             color: row == 0 ? colA : colB,
                             tier: 1,
                             x: px, y: sp1.height * 0.45, z: pz
@@ -300,11 +308,14 @@ public enum DropGenerator {
                 // 3x3 -> 2x2 -> 1 real 3D rigid-body cube pyramid (14 cubes) + corner Tier 1 accents.
                 let tier = isInner ? 1 : 2
                 let sp = tiers[tier]!
-                let side = sp.radius * 1.48
-                let step = side + 0.04
                 let baseN = (tier == 1) ? 3 : 2
-                let useTarget = (tier == 1 && idx < 4)
+                // Small cubes are a goal shape: the small pyramid is always goal cubes, the big one is
+                // built from filler discs so it never looks like a goal.
+                let useTarget = (tier == 1)
                 let col = useTarget ? targetSpec1.color : accentColor
+                let blockKind: DropPropKind = useTarget ? .cube : .disc
+                // Cubes are 1.48r wide, discs 1.92r: space each so nothing overlaps at spawn.
+                let step = (useTarget ? sp.radius * 1.48 : sp.radius * 1.92) + 0.05
                 for layer in 0 ..< baseN {
                     let n = baseN - layer
                     let py = sp.height * 0.5 + Double(layer) * (sp.height + 0.015)
@@ -312,9 +323,10 @@ public enum DropGenerator {
                         for rz in 0 ..< n {
                             let px = cx + (Double(rx) - Double(n - 1) * 0.5) * step
                             let pz = cz + (Double(rz) - Double(n - 1) * 0.5) * step
+                            let layerY = useTarget ? py : sp.height * 0.22 + Double(layer) * (sp.height * 0.44 + 0.015)
                             addProp(
-                                kind: .cube, color: col, tier: tier,
-                                x: px, y: py, z: pz,
+                                kind: blockKind, color: col, tier: tier,
+                                x: px, y: layerY, z: pz,
                                 targetGroupID: useTarget ? 1 : nil
                             )
                         }
@@ -326,8 +338,8 @@ public enum DropGenerator {
                 for i in 0 ..< 8 {
                     let a = (Double(i) / 8.0) * .pi * 2.0
                     addProp(
-                        kind: .sphere, color: palette[(idx + 3) % palette.count], tier: 1,
-                        x: cx + cos(a) * ringR, y: sp1.height * 0.5, z: cz + sin(a) * ringR
+                        kind: .ring, color: palette[(idx + 3) % palette.count], tier: 1,
+                        x: cx + cos(a) * ringR, y: sp1.height * 0.2, z: cz + sin(a) * ringR
                     )
                 }
 
@@ -339,12 +351,14 @@ public enum DropGenerator {
                 let offset = sp.radius * 2.6 + 0.35
                 let isTarget = (tier == 2)
                 let col = isTarget ? targetSpec2.color : accentColor
+                let towerKind: DropPropKind = isTarget ? .cylinder : .disc
+                let layerH = isTarget ? sp.height : sp.height * 0.44
                 let spots = [(-offset, -offset), (offset, -offset), (-offset, offset), (offset, offset)]
                 for (ox, oz) in spots {
                     for layer in 0 ..< stackH {
-                        let py = sp.height * 0.5 + Double(layer) * (sp.height + 0.015)
+                        let py = layerH * 0.5 + Double(layer) * (layerH + 0.015)
                         addProp(
-                            kind: .cylinder, color: col, tier: tier,
+                            kind: towerKind, color: col, tier: tier,
                             x: cx + ox, y: py, z: cz + oz,
                             targetGroupID: isTarget ? 2 : nil
                         )
@@ -368,12 +382,12 @@ public enum DropGenerator {
                         targetGroupID: 2
                     )
                     addProp(
-                        kind: .cube, color: accentColor, tier: 1,
-                        x: cx + ax * 1.85, y: sp1.height * 0.5, z: cz + az * 1.85
+                        kind: .disc, color: accentColor, tier: 1,
+                        x: cx + ax * 1.85, y: sp1.height * 0.22, z: cz + az * 1.85
                     )
                     addProp(
-                        kind: .cube, color: accentColor, tier: 1,
-                        x: cx + ax * 2.32, y: sp1.height * 0.5, z: cz + az * 2.32
+                        kind: .bar, color: accentColor, tier: 1,
+                        x: cx + ax * 2.40, y: sp1.height * 0.21, z: cz + az * 2.40
                     )
                 }
 
@@ -400,8 +414,8 @@ public enum DropGenerator {
                 for i in 0 ..< 10 {
                     let a = (Double(i) / 10.0) * .pi * 2.0 + 0.15
                     addProp(
-                        kind: .sphere, color: palette[(idx + 4) % palette.count], tier: 1,
-                        x: cx + cos(a) * 2.18, y: sp1.height * 0.5, z: cz + sin(a) * 2.18
+                        kind: .ring, color: palette[(idx + 4) % palette.count], tier: 1,
+                        x: cx + cos(a) * 2.18, y: sp1.height * 0.2, z: cz + sin(a) * 2.18
                     )
                 }
 
@@ -409,15 +423,15 @@ public enum DropGenerator {
                 // Massive Tier 5 cylinder flanked by Tier 3 targets & Tier 2/1 orbiters!
                 let sp5 = tiers[5]!
                 addProp(
-                    kind: .cylinder, color: palette[(idx + 5) % palette.count], tier: 5,
-                    x: cx, y: sp5.height * 0.5, z: cz
+                    kind: .disc, color: palette[(idx + 5) % palette.count], tier: 5,
+                    x: cx, y: sp5.height * 0.22, z: cz
                 )
                 let sp3 = tiers[3]!
                 for i in 0 ..< 4 {
                     let a = (Double(i) / 4.0) * .pi * 2.0 + 0.4
                     let isTarget3 = (i < 2)
                     addProp(
-                        kind: isTarget3 ? targetSpec3.kind : .cube,
+                        kind: isTarget3 ? targetSpec3.kind : .bar,
                         color: isTarget3 ? targetSpec3.color : accentColor,
                         tier: 3,
                         x: cx + cos(a) * 1.88, y: sp3.height * 0.5, z: cz + sin(a) * 1.88,
@@ -440,8 +454,8 @@ public enum DropGenerator {
         let sp1 = tiers[1]!
         for i in 0 ..< 12 {
             let a = (Double(i) / 12.0) * .pi * 2.0
-            let px = cos(a) * 1.95
-            let pz = sin(a) * 1.95
+            let px = holeStartX + cos(a) * 1.95
+            let pz = holeStartZ + sin(a) * 1.95
             let tooClose = props.contains { hypot($0.x - px, $0.z - pz) < ($0.radius + sp1.radius + 0.16) }
             if !tooClose {
                 addProp(
@@ -455,12 +469,53 @@ public enum DropGenerator {
             }
         }
 
+        // The spawn sector has no formation: an inner ring and four small corner clusters fill it.
+        for i in 0 ..< 10 {
+            let a = (Double(i) / 10.0) * .pi * 2.0 + 0.3
+            addProp(kind: .ring, color: .rose, tier: 1,
+                    x: holeStartX + cos(a) * 1.5, y: sp1.height * 0.21, z: holeStartZ + sin(a) * 1.5)
+        }
+        for (sx, sz) in [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
+            for (ox, oz) in [(0.0, 0.0), (-0.5, 0.0), (0.0, -0.5)] {
+                addProp(kind: .cube, color: .blue, tier: 1,
+                        x: holeStartX + sx * (1.85 + ox), y: sp1.height * 0.5, z: holeStartZ + sz * (1.85 + oz))
+            }
+        }
+
+        // Paths of small pieces along the borders between open sectors: the formations read as blocks
+        // of a composed map instead of piles scattered on an empty floor.
+        let pathTier = tiers[1]!
+        let pathStep = 0.95
+        let inset = 0.5
+        for r in 0 ..< arena.rows {
+            for c in 0 ..< arena.columns where arena.isOpen(column: c, row: r) {
+                let center = arena.center(column: c, row: r)
+                if arena.isOpen(column: c + 1, row: r) {
+                    let x = center.x + cellSize * 0.5
+                    var z = center.z - cellSize * 0.5 + inset
+                    while z <= center.z + cellSize * 0.5 - inset {
+                        addProp(kind: .ring, color: .rose, tier: 1, x: x, y: pathTier.height * 0.21, z: z)
+                        z += pathStep
+                    }
+                }
+                if arena.isOpen(column: c, row: r + 1) {
+                    let z = center.z + cellSize * 0.5
+                    var x = center.x - cellSize * 0.5 + inset
+                    while x <= center.x + cellSize * 0.5 - inset {
+                        addProp(kind: .bar, color: .teal, tier: 1, x: x, y: pathTier.height * 0.21, z: z)
+                        x += pathStep
+                    }
+                }
+            }
+        }
+
         // Dark hazard spheres (-8s penalty) placed cleanly in gaps on Level 4+
         for _ in 0 ..< profile.hazardCount {
             for _ in 0 ..< 80 {
-                let hx = Double.random(in: -(halfW - 1.8) ... (halfW - 1.8), using: &rng)
-                let hz = Double.random(in: -(halfD - 1.8) ... (halfD - 1.8), using: &rng)
-                if hypot(hx, hz) < 3.6 { continue }
+                let hx = Double.random(in: -(arenaWidth * 0.5 - 1.8) ... (arenaWidth * 0.5 - 1.8), using: &rng)
+                let hz = Double.random(in: -(arenaDepth * 0.5 - 1.8) ... (arenaDepth * 0.5 - 1.8), using: &rng)
+                guard arena.contains(x: hx, z: hz, margin: 1.0) else { continue }
+                if hypot(hx - holeStartX, hz - holeStartZ) < 3.6 { continue }
                 let clear = props.allSatisfy { hypot($0.x - hx, $0.z - hz) > ($0.radius + 0.85) }
                 if clear {
                     addProp(
@@ -472,16 +527,32 @@ public enum DropGenerator {
             }
         }
 
+        // One color per shape, and every goal-shaped piece counts for its goal.
+        let groupOfKind: [DropPropKind: Int] = [
+            targetSpec1.kind: 1, targetSpec2.kind: 2, targetSpec3.kind: 3, targetSpec4.kind: 4,
+        ]
+        props = props.map { prop in
+            let group = prop.isHazard ? nil : groupOfKind[prop.kind]
+            return DropProp(
+                id: prop.id, kind: prop.kind, color: prop.isHazard ? .hazard : prop.kind.signatureColor,
+                tier: prop.tier, x: prop.x, y: prop.y, z: prop.z, radius: prop.radius, height: prop.height,
+                mass: prop.mass, points: prop.points, targetGroupID: group, isHazard: prop.isHazard
+            )
+        }
+
         // Build target list from spawned target props
         var targets: [DropTargetGoal] = []
         let specsByGroup: [(Int, DropPropKind, DropPropColor, Int)] = [
-            (1, targetSpec1.kind, targetSpec1.color, targetSpec1.tier),
-            (2, targetSpec2.kind, targetSpec2.color, targetSpec2.tier),
-            (3, targetSpec3.kind, targetSpec3.color, targetSpec3.tier),
-            (4, targetSpec4.kind, targetSpec4.color, targetSpec4.tier),
+            (1, targetSpec1.kind, targetSpec1.kind.signatureColor, targetSpec1.tier),
+            (2, targetSpec2.kind, targetSpec2.kind.signatureColor, targetSpec2.tier),
+            (3, targetSpec3.kind, targetSpec3.kind.signatureColor, targetSpec3.tier),
+            (4, targetSpec4.kind, targetSpec4.kind.signatureColor, targetSpec4.tier),
         ]
         for (gid, kind, color, tier) in specsByGroup {
-            let count = props.filter { $0.targetGroupID == gid }.count
+            let available = props.filter { $0.targetGroupID == gid }.count
+            // Small goal shapes ask for most of them, not all: no hunting the last lost cube.
+            // The few big ones (capsules, spheres) are all needed.
+            let count = tier <= 2 ? min(available, max(1, Int(Double(available) * 0.7)), tier == 1 ? 30 : 20) : available
             if count > 0 {
                 targets.append(DropTargetGoal(id: gid, kind: kind, color: color, tier: tier, count: count))
             }
@@ -491,15 +562,16 @@ public enum DropGenerator {
         var xpThresholds = defaultLevelUpXP
         var level = DropLevel(
             id: id,
-            arenaWidth: profile.arenaWidth,
-            arenaDepth: profile.arenaDepth,
+            arenaWidth: arenaWidth,
+            arenaDepth: arenaDepth,
             timeLimitSeconds: profile.timeLimitSeconds,
             sizeRadii: defaultRadii,
             pointsPerLevelUp: xpThresholds,
             holeStartX: holeStartX,
             holeStartZ: holeStartZ,
             targets: targets,
-            props: props
+            props: props,
+            layout: arena
         )
 
         if !level.isGrowthCompletable {
@@ -507,15 +579,16 @@ public enum DropGenerator {
                 xpThresholds = defaultLevelUpXP.map { max(12, Int(Double($0) * scale)) }
                 let candidate = DropLevel(
                     id: id,
-                    arenaWidth: profile.arenaWidth,
-                    arenaDepth: profile.arenaDepth,
+                    arenaWidth: arenaWidth,
+                    arenaDepth: arenaDepth,
                     timeLimitSeconds: profile.timeLimitSeconds,
                     sizeRadii: defaultRadii,
                     pointsPerLevelUp: xpThresholds,
                     holeStartX: holeStartX,
                     holeStartZ: holeStartZ,
                     targets: targets,
-                    props: props
+                    props: props,
+                    layout: arena
                 )
                 if candidate.isGrowthCompletable {
                     level = candidate

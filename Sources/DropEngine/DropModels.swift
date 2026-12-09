@@ -7,6 +7,31 @@ public enum DropPropKind: String, CaseIterable, Codable, Sendable, Hashable {
     case capsule
     case pyramid
     case disc
+    case ring
+    case bar
+
+    /// Goal shapes, each in a single size: small cube, cylinder, capsule and big sphere.
+    /// Filler never uses them, so what the goal strip shows is unmistakable on the map.
+    public static let goalKinds: [DropPropKind] = [.cube, .cylinder, .capsule, .sphere]
+
+    /// Every shape has its own color, in the world and in the goal strip.
+    public var signatureColor: DropPropColor {
+        switch self {
+        case .cube: .blue
+        case .cylinder: .coral
+        case .capsule: .mint
+        case .sphere: .amber
+        case .disc: .indigo
+        case .ring: .rose
+        case .bar: .teal
+        case .pyramid: .lime
+        }
+    }
+
+    /// Rolls if nudged: gets rolling friction so it doesn't roll forever.
+    public var isRound: Bool {
+        self == .sphere || self == .capsule || self == .cylinder
+    }
 }
 
 public enum DropPropColor: Int, CaseIterable, Codable, Sendable, Hashable {
@@ -16,6 +41,8 @@ public enum DropPropColor: Int, CaseIterable, Codable, Sendable, Hashable {
     case amber = 3
     case indigo = 4
     case rose = 5
+    case teal = 6
+    case lime = 7
     case hazard = 99
 }
 
@@ -95,7 +122,72 @@ public struct DropProp: Codable, Equatable, Hashable, Sendable, Identifiable {
             return max(height * 0.55, radius * 0.83)
         case .pyramid:
             return radius * 0.98
+        case .ring:
+            return radius * 0.97
+        case .bar:
+            // Box of length 2r and width 0.62r lying flat -> half-diagonal ≈ 1.047r
+            return radius * 1.05
         }
+    }
+
+    /// Smallest cross-section: a long piece can go in end-first or tilted once this fits, even if
+    /// `physicalFitRadius` (lying flat) doesn't. The rim physics decides whether it actually drops.
+    public var narrowFitRadius: Double {
+        switch kind {
+        case .capsule: radius * 0.70
+        case .bar: radius * 0.45
+        default: physicalFitRadius
+        }
+    }
+}
+
+/// The arena's shape: a grid of square sectors, some of them closed, centered on the origin.
+/// Walls follow the outline of the open sectors (rectangle, octagon, L, T, U, cross…).
+public struct DropArenaLayout: Codable, Equatable, Sendable {
+    public let columns: Int
+    public let rows: Int
+    public let cellSize: Double
+    /// Row-major, row 0 at the most negative z.
+    public let open: [Bool]
+
+    public init(columns: Int, rows: Int, cellSize: Double, open: [Bool]) {
+        self.columns = columns
+        self.rows = rows
+        self.cellSize = cellSize
+        self.open = open
+    }
+
+    public static func full(columns: Int, rows: Int, cellSize: Double) -> DropArenaLayout {
+        DropArenaLayout(columns: columns, rows: rows, cellSize: cellSize, open: Array(repeating: true, count: columns * rows))
+    }
+
+    public var width: Double { Double(columns) * cellSize }
+    public var depth: Double { Double(rows) * cellSize }
+    public var isRectangle: Bool { open.allSatisfy { $0 } }
+
+    public func isOpen(column: Int, row: Int) -> Bool {
+        column >= 0 && column < columns && row >= 0 && row < rows && open[row * columns + column]
+    }
+
+    public func center(column: Int, row: Int) -> (x: Double, z: Double) {
+        ((Double(column) + 0.5) * cellSize - width * 0.5, (Double(row) + 0.5) * cellSize - depth * 0.5)
+    }
+
+    public func cell(x: Double, z: Double) -> (column: Int, row: Int) {
+        (Int(floor((x + width * 0.5) / cellSize)), Int(floor((z + depth * 0.5) / cellSize)))
+    }
+
+    public func isOpen(x: Double, z: Double) -> Bool {
+        let c = cell(x: x, z: z)
+        return isOpen(column: c.column, row: c.row)
+    }
+
+    /// The point is inside the open area with at least `margin` to every wall (checked on the
+    /// point and its eight neighbors at that distance).
+    public func contains(x: Double, z: Double, margin: Double) -> Bool {
+        let d = margin * 0.7071
+        let probes = [(0.0, 0.0), (margin, 0), (-margin, 0), (0, margin), (0, -margin), (d, d), (d, -d), (-d, d), (-d, -d)]
+        return probes.allSatisfy { isOpen(x: x + $0.0, z: z + $0.1) }
     }
 }
 
@@ -116,6 +208,7 @@ public struct DropLevel: Codable, Equatable, Sendable {
     public let holeStartZ: Double
     public let targets: [DropTargetGoal]
     public let props: [DropProp]
+    public let layout: DropArenaLayout
 
     public init(
         id: String,
@@ -127,7 +220,8 @@ public struct DropLevel: Codable, Equatable, Sendable {
         holeStartX: Double,
         holeStartZ: Double,
         targets: [DropTargetGoal],
-        props: [DropProp]
+        props: [DropProp],
+        layout: DropArenaLayout? = nil
     ) {
         self.id = id
         self.arenaWidth = arenaWidth
@@ -139,6 +233,7 @@ public struct DropLevel: Codable, Equatable, Sendable {
         self.holeStartZ = holeStartZ
         self.targets = targets
         self.props = props
+        self.layout = layout ?? .full(columns: 1, rows: 1, cellSize: max(arenaWidth, arenaDepth))
     }
 
     public var totalTargetItems: Int {
