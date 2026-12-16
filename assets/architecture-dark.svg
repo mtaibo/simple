@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 196" width="840" height="196" role="img" aria-label="Simple repository architecture">
+  <rect x="0.5" y="0.5" width="839" height="195" rx="12" fill="#121317" stroke="#282c35" stroke-width="1" />
+  <text x="24" y="24" fill="#8b949e" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="10" font-weight="600" letter-spacing="0.5">MODULE</text>
+  <text x="196" y="24" fill="#8b949e" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="10" font-weight="600" letter-spacing="0.5">ROLE</text>
+  <text x="644" y="24" fill="#8b949e" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="10" font-weight="600" letter-spacing="0.5">STACK</text>
+  <line x1="0.5" y1="36" x2="839.5" y2="36" stroke="#282c35" stroke-width="1" />
+  <text x="24" y="61" fill="#6895fa" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="11.5" font-weight="600">Sources/SimpleCore/</text>
+  <text x="196" y="61" fill="#9ea3ae" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">Game registry, SplitMix64 daily seeding, stats and sharing</text>
+  <text x="644" y="61" fill="#8b949e" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="10.5">Pure Swift</text>
+  <line x1="24" y1="76" x2="816" y2="76" stroke="#1d2027" stroke-width="1" />
+  <text x="24" y="101" fill="#6895fa" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="11.5" font-weight="600">Sources/ShiftEngine/</text>
+  <text x="196" y="101" fill="#9ea3ae" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">Shift rules, bitboard difficulty solver and level generator</text>
+  <text x="644" y="101" fill="#8b949e" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="10.5">Pure Swift</text>
+  <line x1="24" y1="116" x2="816" y2="116" stroke="#1d2027" stroke-width="1" />
+  <text x="24" y="141" fill="#6895fa" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="11.5" font-weight="600">Sources/DropEngine/</text>
+  <text x="196" y="141" fill="#9ea3ae" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">3D sector arena layout, fit metrics and growth generator</text>
+  <text x="644" y="141" fill="#8b949e" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="10.5">Pure Swift</text>
+  <line x1="24" y1="156" x2="816" y2="156" stroke="#1d2027" stroke-width="1" />
+  <text x="24" y="181" fill="#6895fa" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="11.5" font-weight="600">App/</text>
+  <text x="196" y="181" fill="#9ea3ae" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">SwiftUI shell, SpriteKit/SceneKit renderers, audio &amp; haptics</text>
+  <text x="644" y="181" fill="#8b949e" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="10.5">SwiftUI · XcodeGen</text>
+</svg>

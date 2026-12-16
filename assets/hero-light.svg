@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 94" width="640" height="94" role="img" aria-label="Simple — Minimalist native iOS arcade and puzzle games — no ads, no clutter.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 94" width="840" height="94" role="img" aria-label="Simple: Minimalist native iOS arcade and puzzle games, no ads or clutter.">
   <rect x="0.5" y="8.5" width="58" height="58" rx="13" fill="#ffffff" stroke="#d6dae2" stroke-width="1" />
   <rect x="13.5" y="21.5" width="20.5" height="9.5" rx="3" fill="#101113" />
   <rect x="36" y="21.5" width="9.5" height="20.5" rx="3" fill="#101113" />
@@ -6,7 +6,7 @@
   <rect x="25" y="44" width="20.5" height="9.5" rx="3" fill="#101113" />
   <rect x="25" y="33" width="9" height="9" rx="2.5" fill="#d6dae2" />
   <text x="76" y="38" fill="#101113" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="32" font-weight="600" letter-spacing="-0.9">Simple</text>
-  <text x="76" y="61" fill="#525660" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="15.5" font-weight="400" letter-spacing="-0.15">Minimalist native iOS arcade and puzzle games — no ads, no clutter.</text>
-  <line x1="0" y1="84" x2="640" y2="84" stroke="#d6dae2" stroke-width="1" />
+  <text x="76" y="61" fill="#525660" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="15.5" font-weight="400" letter-spacing="-0.15">Minimalist native iOS arcade and puzzle games, no ads or clutter.</text>
+  <line x1="0" y1="84" x2="840" y2="84" stroke="#d6dae2" stroke-width="1" />
   <rect x="0" y="83" width="58" height="2" rx="1" fill="#2457d6" />
 </svg>
